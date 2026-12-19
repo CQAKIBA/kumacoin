@@ -19,6 +19,11 @@
 #include <QDateTime>
 #include <QtAlgorithms>
 
+#include <map>
+#include <set>
+#include <algorithm>
+#include <vector>
+
 // Amount column is right-aligned it contains numbers
 static int column_alignments[] = {
         Qt::AlignLeft|Qt::AlignVCenter,
@@ -51,7 +56,10 @@ class TransactionTablePriv
 public:
     TransactionTablePriv(CWallet *wallet, TransactionTableModel *parent):
             wallet(wallet),
-            parent(parent)
+            parent(parent),
+            miningDays(30),
+            activeWalletTotal(0),
+            walletTxidsLoaded(0)
     {
     }
     CWallet *wallet;
@@ -62,21 +70,117 @@ public:
      * this is sorted by sha256.
      */
     QList<TransactionRecord> cachedWallet;
+    std::vector<uint256> walletTxids;
+    std::set<uint256> pendingWalletUpdates;
+    std::set<uint256> activeWalletUpdates;
+    std::set<std::pair<int64, uint256> > miningExpiry;
+    int miningDays;
+    size_t activeWalletTotal;
+    size_t walletTxidsLoaded;
+
+    bool withinMiningPeriod(const CWalletTx &tx, int64 now) const
+    {
+        return !miningDays || (!tx.IsCoinBase() && !tx.IsCoinStake()) ||
+               (int64)tx.nTime + (int64)miningDays * 86400 > now;
+    }
+
+    void trackMiningExpiry(const uint256 &hash, const CWalletTx &tx)
+    {
+        if(miningDays && (tx.IsCoinBase() || tx.IsCoinStake()))
+            miningExpiry.insert(std::make_pair((int64)tx.nTime + (int64)miningDays * 86400, hash));
+    }
 
     /* Query entire wallet anew from core.
      */
     void refreshWallet()
     {
-        OutputDebugStringF("refreshWallet\n");
+        int64 startMillis = GetTimeMillis();
+        parent->beginResetModel();
         cachedWallet.clear();
+        miningExpiry.clear();
+        parent->endResetModel();
+        walletTxids.clear();
         {
             LOCK(wallet->cs_wallet);
+            walletTxids.reserve(wallet->mapWallet.size());
             for(std::map<uint256, CWalletTx>::iterator it = wallet->mapWallet.begin(); it != wallet->mapWallet.end(); ++it)
+                walletTxids.push_back(it->first);
+        }
+        walletTxidsLoaded = 0;
+        OutputDebugStringF("wallet-ui-history-snapshot txids=%d elapsed_ms=%d\n",
+                           (int)walletTxids.size(), (int)(GetTimeMillis() - startMillis));
+    }
+
+    bool loadNextWalletBatch()
+    {
+        int64 startMillis = GetTimeMillis();
+        size_t batchStart = walletTxidsLoaded;
+        const size_t maxBatchSize = 1000;
+        const int batchTimeBudgetMillis = 25;
+        size_t batchEnd = std::min(walletTxidsLoaded + maxBatchSize, walletTxids.size());
+        QList<TransactionRecord> batchRecords;
+        int64 lockStart = GetTimeMillis();
+        const int64 now = GetTime();
+        int64 lockAcquired;
+
+        {
+            LOCK(wallet->cs_wallet);
+            lockAcquired = GetTimeMillis();
+            for(size_t i = walletTxidsLoaded; i < batchEnd; ++i)
             {
-                if(TransactionRecord::showTransaction(it->second))
-                    cachedWallet.append(TransactionRecord::decomposeTransaction(wallet, it->second));
+                std::map<uint256, CWalletTx>::iterator it = wallet->mapWallet.find(walletTxids[i]);
+                if(it != wallet->mapWallet.end() && withinMiningPeriod(it->second, now) &&
+                   TransactionRecord::showTransaction(it->second))
+                {
+                    const QList<TransactionRecord> records = TransactionRecord::decomposeTransaction(wallet, it->second);
+                    if(!records.isEmpty())
+                        trackMiningExpiry(it->first, it->second);
+                    batchRecords.append(records);
+                }
+
+                if((i - batchStart + 1) % 25 == 0 &&
+                   GetTimeMillis() - startMillis >= batchTimeBudgetMillis)
+                {
+                    batchEnd = i + 1;
+                    break;
+                }
             }
         }
+
+        int64 insertStart = GetTimeMillis();
+        int64 beginNotifyMs = 0;
+        int64 appendMs = 0;
+        int64 endNotifyMs = 0;
+        if(!batchRecords.isEmpty())
+        {
+            int first = cachedWallet.size();
+            int last = first + batchRecords.size() - 1;
+            parent->beginInsertRows(QModelIndex(), first, last);
+            int64 appendStart = GetTimeMillis();
+            cachedWallet.append(batchRecords);
+            int64 endNotifyStart = GetTimeMillis();
+            parent->endInsertRows();
+            beginNotifyMs = appendStart - insertStart;
+            appendMs = endNotifyStart - appendStart;
+            endNotifyMs = GetTimeMillis() - endNotifyStart;
+        }
+
+        walletTxidsLoaded = batchEnd;
+        static unsigned int batchCount = 0;
+        ++batchCount;
+        int batchElapsed = (int)(GetTimeMillis() - startMillis);
+        if(batchElapsed >= 100 || batchCount % 25 == 0)
+            OutputDebugStringF("wallet-ui-history-batch batch=%u txids=%d records=%d loaded=%d total=%d elapsed_ms=%d lock_wait_ms=%d decompose_ms=%d insert_ms=%d begin_notify_ms=%d append_ms=%d end_notify_ms=%d\n",
+                               batchCount, (int)(batchEnd - batchStart), batchRecords.size(),
+                               (int)walletTxidsLoaded, (int)walletTxids.size(), batchElapsed,
+                               (int)(lockAcquired - lockStart), (int)(insertStart - lockAcquired),
+                               (int)(beginNotifyMs + appendMs + endNotifyMs),
+                               (int)beginNotifyMs, (int)appendMs, (int)endNotifyMs);
+        if(walletTxidsLoaded < walletTxids.size())
+            return true;
+
+        walletTxids.clear();
+        return false;
     }
 
     /* Update our model of the wallet incrementally, to synchronize our model of the wallet
@@ -86,6 +190,8 @@ public:
      */
     void updateWallet(const uint256 &hash, int status)
     {
+        int changedFirst = -1;
+        int changedLast = -1;
         OutputDebugStringF("updateWallet %s %i\n", hash.ToString().c_str(), status);
         {
             LOCK(wallet->cs_wallet);
@@ -104,7 +210,10 @@ public:
             bool inModel = (lower != upper);
 
             // Determine whether to show transaction or not
-            bool showTransaction = (inWallet && TransactionRecord::showTransaction(mi->second));
+            bool showTransaction = inWallet && withinMiningPeriod(mi->second, GetTime()) &&
+                                   TransactionRecord::showTransaction(mi->second);
+            if(showTransaction)
+                trackMiningExpiry(hash, mi->second);
 
             if(status == CT_UPDATED)
             {
@@ -160,10 +269,32 @@ public:
                 parent->endRemoveRows();
                 break;
             case CT_UPDATED:
-                // Miscellaneous updates -- nothing to do, status update will take care of this, and is only computed for
-                // visible transactions.
+                // Notify the affected rows so the proxy can update their status and sort
+                // position without rescanning every wallet transaction.
+                if(inModel)
+                {
+                    changedFirst = lowerIndex;
+                    changedLast = upperIndex - 1;
+                    for(int row = lowerIndex; row < upperIndex; ++row)
+                        cachedWallet[row].updateStatus(mi->second);
+                }
                 break;
             }
+        }
+
+        if(changedFirst >= 0)
+        {
+#if QT_VERSION >= QT_VERSION_CHECK(5, 0, 0)
+            QVector<int> changedRoles;
+            changedRoles << Qt::DisplayRole << Qt::EditRole << Qt::DecorationRole
+                         << Qt::ToolTipRole << Qt::ForegroundRole;
+            parent->dataChanged(parent->index(changedFirst, 0),
+                                parent->index(changedLast, parent->columnCount(QModelIndex()) - 1),
+                                changedRoles);
+#else
+            parent->dataChanged(parent->index(changedFirst, 0),
+                                parent->index(changedLast, parent->columnCount(QModelIndex()) - 1));
+#endif
         }
     }
 
@@ -221,11 +352,27 @@ TransactionTableModel::TransactionTableModel(CWallet* wallet, WalletModel *paren
         wallet(wallet),
         walletModel(parent),
         priv(new TransactionTablePriv(wallet, this)),
-        cachedNumBlocks(0)
+        cachedNumBlocks(0),
+        measuringStatusSortReads(false),
+        statusSortRoleReads(0),
+        lastConfirmationPollMillis(0),
+        autoHistory(GetBoolArg("-historyautoupdate", true)),
+        historyInitialized(false), historyBusy(false), historySorting(false),
+        historyPercent(0), requestedMiningDays(30), historyTimer(new QTimer(this))
 {
+    const int64 configuredDays = GetArg("-mininghistorydays", 30);
+    if(configuredDays == 0 || configuredDays == 1 || configuredDays == 7 ||
+       configuredDays == 30 || configuredDays == 180 || configuredDays == 365)
+        requestedMiningDays = (int)configuredDays;
     columns << QString() << tr("Date") << tr("Type") << tr("Address") << tr("Amount");
+    lastConfirmationPollMillis = GetTimeMillis();
 
-    priv->refreshWallet();
+    connect(historyTimer, SIGNAL(timeout()), this, SLOT(refreshHistoryAutomatically()));
+    if(autoHistory)
+    {
+        historyTimer->start(30000);
+        QTimer::singleShot(0, this, SLOT(refreshHistoryAutomatically()));
+    }
 
     QTimer *timer = new QTimer(this);
     connect(timer, SIGNAL(timeout()), this, SLOT(updateConfirmations()));
@@ -241,23 +388,180 @@ TransactionTableModel::~TransactionTableModel()
 
 void TransactionTableModel::updateTransaction(const QString &hash, int status)
 {
+    Q_UNUSED(status);
     uint256 updated;
     updated.SetHex(hash.toStdString());
+    const bool first = priv->pendingWalletUpdates.empty();
+    priv->pendingWalletUpdates.insert(updated);
+    if(first && !historyBusy)
+        emit historyUpdateStateChanged();
+}
 
-    priv->updateWallet(updated, status);
+void TransactionTableModel::setHistoryAutoUpdate(bool enabled)
+{
+    autoHistory = enabled;
+    if(enabled)
+    {
+        historyTimer->start(30000);
+        QTimer::singleShot(0, this, SLOT(refreshHistoryAutomatically()));
+    }
+    else
+        historyTimer->stop();
+    emit historyUpdateStateChanged();
+}
+
+void TransactionTableModel::setMiningHistoryDays(int days)
+{
+    requestedMiningDays = days;
+    emit historyUpdateStateChanged();
+    if(autoHistory)
+        QTimer::singleShot(0, this, SLOT(refreshHistoryAutomatically()));
+}
+
+QString TransactionTableModel::historyUpdateText() const
+{
+    if(historySorting)
+        return tr("履歴を並べ替え中…");
+    if(historyBusy)
+        return tr("履歴更新中… (%1%)").arg(historyPercent);
+    if(autoHistory)
+        return tr("履歴更新（自動）");
+    if(!priv->pendingWalletUpdates.empty() ||
+       (historyInitialized && requestedMiningDays != priv->miningDays))
+        return tr("履歴更新（新着あり）");
+    return tr("履歴更新（手動）");
+}
+
+void TransactionTableModel::refreshHistoryAutomatically()
+{
+    if(autoHistory)
+        refreshHistory();
+}
+
+void TransactionTableModel::refreshHistory()
+{
+    if(historyBusy)
+        return;
+    const bool reload = !historyInitialized || requestedMiningDays != priv->miningDays;
+    if(!reload)
+    {
+        const int64 now = GetTime();
+        while(!priv->miningExpiry.empty() && priv->miningExpiry.begin()->first <= now)
+        {
+            priv->pendingWalletUpdates.insert(priv->miningExpiry.begin()->second);
+            priv->miningExpiry.erase(priv->miningExpiry.begin());
+        }
+        if(priv->pendingWalletUpdates.empty())
+            return;
+    }
+    historyBusy = true;
+    historyPercent = 0;
+    if(reload)
+    {
+        historyInitialized = false;
+        priv->miningDays = requestedMiningDays;
+        emit historyReloadStarted();
+        priv->pendingWalletUpdates.clear();
+        priv->refreshWallet();
+    }
+    else
+    {
+        priv->activeWalletUpdates.swap(priv->pendingWalletUpdates);
+        priv->activeWalletTotal = priv->activeWalletUpdates.size();
+    }
+    emit historyUpdateStateChanged();
+    QTimer::singleShot(0, this, SLOT(loadMoreWalletTransactions()));
+}
+
+void TransactionTableModel::loadMoreWalletTransactions()
+{
+    if(!historyInitialized)
+    {
+        if(!priv->loadNextWalletBatch())
+        {
+            historySorting = true;
+            emit historyUpdateStateChanged();
+            QTimer::singleShot(30, this, SLOT(finishInitialHistory()));
+            return;
+        }
+        historyPercent = (int)(100 * priv->walletTxidsLoaded / priv->walletTxids.size());
+    }
+    else
+    {
+        const int64 started = GetTimeMillis();
+        do
+        {
+            const uint256 hash = *priv->activeWalletUpdates.begin();
+            priv->activeWalletUpdates.erase(priv->activeWalletUpdates.begin());
+            priv->updateWallet(hash, CT_UPDATED);
+        }
+        while(!priv->activeWalletUpdates.empty() && GetTimeMillis() - started < 25);
+
+        if(priv->activeWalletUpdates.empty())
+        {
+            historyBusy = false;
+            emit historyUpdateStateChanged();
+            return;
+        }
+        historyPercent = (int)(100 * (priv->activeWalletTotal - priv->activeWalletUpdates.size()) / priv->activeWalletTotal);
+    }
+    emit historyUpdateStateChanged();
+    QTimer::singleShot(1, this, SLOT(loadMoreWalletTransactions()));
+}
+
+void TransactionTableModel::finishInitialHistory()
+{
+    historyInitialized = true;
+    emit refreshCompleted();
+    historySorting = false;
+    historyBusy = false;
+    emit historyUpdateStateChanged();
+}
+
+bool TransactionTableModel::isRefreshing() const
+{
+    return !historyInitialized;
+}
+
+bool TransactionTableModel::isRecentPayment(int row, qint64 cutoff) const
+{
+    const TransactionRecord &record = priv->cachedWallet.at(row);
+    return record.transactionTime > cutoff &&
+           record.type != TransactionRecord::Generated &&
+           record.type != TransactionRecord::StakeMint;
 }
 
 void TransactionTableModel::updateConfirmations()
 {
+    int64 nowMillis = GetTimeMillis();
+    int pollGapMillis = (int)(nowMillis - lastConfirmationPollMillis);
+    lastConfirmationPollMillis = nowMillis;
+    if(pollGapMillis > MODEL_UPDATE_DELAY * 4)
+        OutputDebugStringF("wallet-ui-event-loop-gap gap_ms=%d height=%d loaded=%d total=%d\n",
+                           pollGapMillis, nBestHeight, (int)priv->walletTxidsLoaded,
+                           (int)priv->walletTxids.size());
+
     if(nBestHeight != cachedNumBlocks)
     {
         cachedNumBlocks = nBestHeight;
-        // Blocks came in since last poll.
-        // Invalidate status (number of confirmations) and (possibly) description
-        //  for all rows. Qt is smart enough to only actually request the data for the
-        //  visible rows.
-        emit dataChanged(index(0, Status), index(priv->size()-1, Status));
-        emit dataChanged(index(0, ToAddress), index(priv->size()-1, ToAddress));
+        int rows = priv->size();
+        if(rows == 0)
+            return;
+
+        int64 startMillis = GetTimeMillis();
+        static unsigned int confirmationUpdateCount = 0;
+        ++confirmationUpdateCount;
+        statusSortRoleReads = 0;
+        measuringStatusSortReads = true;
+        // Repaint the views without broadcasting a full-table dataChanged signal.
+        // QSortFilterProxyModel can rescan every row even when the changed roles do
+        // not include its sort role. data() refreshes stale status lazily for visible rows.
+        emit confirmationsChanged();
+        measuringStatusSortReads = false;
+        int elapsed = (int)(GetTimeMillis() - startMillis);
+        if(elapsed >= 100 || confirmationUpdateCount % 25 == 0)
+            OutputDebugStringF("wallet-ui-confirmations height=%d rows=%d elapsed_ms=%d status_sort_reads=%u\n",
+                               nBestHeight, rows, elapsed, statusSortRoleReads);
     }
 }
 
@@ -502,7 +806,15 @@ QVariant TransactionTableModel::data(const QModelIndex &index, int role) const
 {
     if(!index.isValid())
         return QVariant();
+    if(measuringStatusSortReads && role == Qt::EditRole && index.column() == Status)
+        ++statusSortRoleReads;
     TransactionRecord *rec = static_cast<TransactionRecord*>(index.internalPointer());
+    if(rec->statusUpdateNeeded())
+    {
+        TransactionRecord *freshRec = priv->index(index.row());
+        if(freshRec)
+            rec = freshRec;
+    }
 
     switch(role)
     {

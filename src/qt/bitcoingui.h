@@ -14,8 +14,10 @@ class SendCoinsDialog;
 class SignVerifyMessageDialog;
 class Notificator;
 class RPCConsole;
+class StakeWeightWorker;
 
 QT_BEGIN_NAMESPACE
+class QActionGroup;
 class QLabel;
 class QLineEdit;
 class QTableView;
@@ -56,6 +58,7 @@ protected:
 private:
     ClientModel *clientModel;
     WalletModel *walletModel;
+    StakeWeightWorker *stakeWeightWorker;
 
     QStackedWidget *centralWidget;
 
@@ -76,6 +79,9 @@ private:
     QMenuBar *appMenuBar;
     QAction *overviewAction;
     QAction *historyAction;
+    QAction *refreshHistoryAction;
+    QAction *autoHistoryAction;
+    QActionGroup *miningHistoryActions;
     QAction *quitAction;
     QAction *sendCoinsAction;
     QAction *addressBookAction;
@@ -133,6 +139,10 @@ public slots:
     void handleURI(QString strURI);
 
 private slots:
+    void refreshWalletHistory();
+    void updateHistoryAction();
+    void setAutomaticHistory(bool enabled);
+    void setMiningHistoryPeriod(QAction *action);
     /** Switch to overview (home) page */
     void gotoOverviewPage();
     /** Switch to history (transactions) page */

@@ -392,6 +392,7 @@ public:
     mutable int64 nDebitCached;
     mutable int64 nCreditCached;
     mutable int64 nAvailableCreditCached;
+    mutable unsigned int nAvailableOutputsCached;
     mutable int64 nChangeCached;
 
     CWalletTx()
@@ -433,6 +434,7 @@ public:
         nDebitCached = 0;
         nCreditCached = 0;
         nAvailableCreditCached = 0;
+        nAvailableOutputsCached = 0;
         nChangeCached = 0;
         nOrderPos = -1;
     }
@@ -587,29 +589,44 @@ public:
         return nCreditCached;
     }
 
-    int64 GetAvailableCredit(bool fUseCache=true) const
+    int64 GetAvailableCredit(bool fUseCache=true, unsigned int* availableOutputs=nullptr) const
     {
         // Must wait until coinbase is safely deep enough in the chain before valuing it
         if ((IsCoinBase() || IsCoinStake()) && GetBlocksToMaturity() > 0)
+        {
+            if (availableOutputs)
+                *availableOutputs = 0;
             return 0;
+        }
 
         if (fUseCache && fAvailableCreditCached)
+        {
+            if (availableOutputs)
+                *availableOutputs = nAvailableOutputsCached;
             return nAvailableCreditCached;
+        }
 
         int64 nCredit = 0;
+        unsigned int outputs = 0;
         for (unsigned int i = 0; i < vout.size(); i++)
         {
             if (!IsSpent(i))
             {
                 const CTxOut &txout = vout[i];
-                nCredit += pwallet->GetCredit(txout);
+                const int64 credit = pwallet->GetCredit(txout);
+                nCredit += credit;
+                if (credit > 0)
+                    ++outputs;
                 if (!MoneyRange(nCredit))
                     throw std::runtime_error("CWalletTx::GetAvailableCredit() : value out of range");
             }
         }
 
         nAvailableCreditCached = nCredit;
+        nAvailableOutputsCached = outputs;
         fAvailableCreditCached = true;
+        if (availableOutputs)
+            *availableOutputs = outputs;
         return nCredit;
     }
 

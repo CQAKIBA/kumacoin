@@ -14,13 +14,16 @@
 #include "checkpoints.h"
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
-#include <boost/filesystem/convenience.hpp>
 #include <boost/interprocess/sync/file_lock.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <openssl/crypto.h>
 
-#ifndef WIN32
+#ifdef WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 using namespace std;
@@ -227,8 +230,10 @@ std::string HelpMessage()
         "  -pid=<file>            " + _("Specify pid file (default: KumaCoind.pid)") + "\n" +
         "  -gen                   " + _("Generate coins") + "\n" +
         "  -gen=0                 " + _("Don't generate coins") + "\n" +
+        "  -stakesearchinterval=<n> " + _("Minimum seconds between stake searches (default: 1; higher values reduce CPU use and staking chances)") + "\n" +
         "  -datadir=<dir>         " + _("Specify data directory") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 25)") + "\n" +
+        "  -dbnosync              " + _("Disable synchronous database commits (faster, less safe after power loss)") + "\n" +
         "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n" +
         "  -timeout=<n>           " + _("Specify connection timeout in milliseconds (default: 5000)") + "\n" +
         "  -proxy=<ip:port>       " + _("Connect through socks proxy") + "\n" +
@@ -290,7 +295,9 @@ std::string HelpMessage()
         "  -salvagewallet         " + _("Attempt to recover private keys from a corrupt wallet.dat") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
+        "  -historyautoupdate=<n> " + _("Automatically refresh the Qt transaction history (0 or 1, default: 1)") + "\n" +
         "  -loadblock=<file>      " + _("Imports blocks from external blk000?.dat file") + "\n" +
+        "  -reindex               " + _("Rebuild the block index from existing blk*.dat files (one-time)") + "\n" +
 
         "\n" + _("Block creation options:") + "\n" +
         "  -blockminsize=<n>      "   + _("Set minimum block size in bytes (default: 0)") + "\n" +
@@ -313,11 +320,37 @@ std::string HelpMessage()
     return strUsage;
 }
 
+static bool GetNumberedBlockDataFile(const boost::filesystem::path& path, unsigned int& number)
+{
+    const string name = path.filename().string();
+    if (name.size() < 8 || name.compare(0, 3, "blk") != 0 ||
+        name.compare(name.size() - 4, 4, ".dat") != 0)
+        return false;
+    number = 0;
+    for (size_t i = 3; i < name.size() - 4; ++i)
+    {
+        if (name[i] < '0' || name[i] > '9')
+            return false;
+        unsigned int digit = name[i] - '0';
+        if (number > (429496729u - digit) / 10)
+            return false;
+        number = number * 10 + digit;
+    }
+    return name == strprintf("blk%04u.dat", number);
+}
+
 /** Initialize bitcoin.
  *  @pre Parameters should be parsed and config file should be read.
  */
 bool AppInit2()
 {
+    const boost::filesystem::path pathReindexMarker = GetDataDir() / ".reindexing";
+    const bool fReindexMarkerExists = boost::filesystem::exists(pathReindexMarker);
+    const bool fReindex = GetBoolArg("-reindex", false) || fReindexMarkerExists;
+    bool fReindexExpectedTip = false;
+    uint256 hashReindexExpectedTip;
+    vector<boost::filesystem::path> vReindexBlockFiles;
+
     // ********************************************************* Step 1: setup
 #ifdef _MSC_VER
     // Turn off Microsoft heap dump noise
@@ -518,6 +551,7 @@ bool AppInit2()
 
     uiInterface.InitMessage(_("Verifying database integrity..."));
 
+    int64 nDatabaseOpenStart = GetTimeMillis();
     if (!bitdb.Open(GetDataDir()))
     {
         string msg = strprintf(_("Error initializing database environment %s!"
@@ -525,6 +559,8 @@ bool AppInit2()
                                  " everything from it except for wallet.dat."), strDataDir.c_str());
         return InitError(msg);
     }
+    printf("Opened Berkeley DB environment in %"PRI64d"ms\n",
+           GetTimeMillis() - nDatabaseOpenStart);
 
     if (GetBoolArg("-salvagewallet"))
     {
@@ -533,9 +569,12 @@ bool AppInit2()
             return false;
     }
 
-    if (filesystem::exists(GetDataDir() / "wallet.dat"))
+    if (boost::filesystem::exists(GetDataDir() / "wallet.dat"))
     {
+        int64 nWalletVerifyStart = GetTimeMillis();
         CDBEnv::VerifyResult r = bitdb.Verify("wallet.dat", CWalletDB::Recover);
+        printf("Verified wallet database in %"PRI64d"ms\n",
+               GetTimeMillis() - nWalletVerifyStart);
         if (r == CDBEnv::RECOVER_OK)
         {
             string msg = strprintf(_("Warning: wallet.dat corrupt, data salvaged!"
@@ -683,6 +722,118 @@ bool AppInit2()
         return InitError(msg);
     }
 
+    if (fReindex)
+    {
+        try
+        {
+            for (boost::filesystem::directory_iterator it(GetDataDir()), end; it != end; ++it)
+            {
+                unsigned int number;
+                if (boost::filesystem::is_regular_file(it->path()) &&
+                    GetNumberedBlockDataFile(it->path(), number))
+                    vReindexBlockFiles.push_back(it->path());
+            }
+        }
+        catch (const boost::filesystem::filesystem_error& e)
+        {
+            return InitError(strprintf(_("Unable to list block data files for reindex: %s"), e.what()));
+        }
+        sort(vReindexBlockFiles.begin(), vReindexBlockFiles.end());
+        if (vReindexBlockFiles.empty())
+            return InitError(_("Reindex requested, but no numbered blk*.dat files were found. The existing block index was left untouched."));
+
+        unsigned int nExpectedBlockFile = 1;
+        BOOST_FOREACH(const boost::filesystem::path& blockFile, vReindexBlockFiles)
+        {
+            unsigned int nBlockFile = 0;
+            if (!GetNumberedBlockDataFile(blockFile, nBlockFile) || nBlockFile != nExpectedBlockFile)
+                return InitError(_("Reindex requires a complete sequence of numbered block files starting at blk0001.dat. The existing block index was left untouched."));
+            ++nExpectedBlockFile;
+        }
+
+        boost::filesystem::path pathBlockIndex = GetDataDir() / "blkindex.dat";
+        if (fReindexMarkerExists)
+        {
+            FILE* marker = fopen(pathReindexMarker.string().c_str(), "rb");
+            if (!marker)
+                return InitError(_("Unable to read the reindex progress marker."));
+            char markerValue[100] = {0};
+            if (!fgets(markerValue, sizeof(markerValue), marker))
+            {
+                fclose(marker);
+                return InitError(_("The reindex progress marker is empty."));
+            }
+            fclose(marker);
+            string expectedTip(markerValue);
+            while (!expectedTip.empty() && (expectedTip[expectedTip.size() - 1] == '\n' || expectedTip[expectedTip.size() - 1] == '\r'))
+                expectedTip.erase(expectedTip.size() - 1);
+            if (expectedTip != "-")
+            {
+                if (expectedTip.size() != 64)
+                    return InitError(_("The reindex progress marker is invalid."));
+                hashReindexExpectedTip.SetHex(expectedTip);
+                fReindexExpectedTip = true;
+            }
+        }
+        else if (boost::filesystem::exists(GetDataDir() / "wallet.dat"))
+        {
+            CWalletDB walletdb("wallet.dat", "r");
+            CBlockLocator locator;
+            if (walletdb.ReadBestBlock(locator) && locator.GetLastBlockHash(hashReindexExpectedTip))
+            {
+                fReindexExpectedTip = true;
+            }
+        }
+
+        FILE* marker = fopen(pathReindexMarker.string().c_str(), "wb");
+        if (!marker)
+            return InitError(_("Unable to create the reindex progress marker."));
+        int nMarkerWrite = fprintf(marker, "%s\n", fReindexExpectedTip ? hashReindexExpectedTip.ToString().c_str() : "-");
+        int nMarkerSync = fflush(marker);
+        if (nMarkerSync == 0)
+        {
+#ifdef WIN32
+            nMarkerSync = _commit(_fileno(marker));
+#else
+            nMarkerSync = fsync(fileno(marker));
+#endif
+        }
+        int nMarkerClose = fclose(marker);
+        if (nMarkerWrite < 0 || nMarkerSync != 0 || nMarkerClose != 0)
+            return InitError(_("Unable to write the reindex progress marker; the existing block index was left untouched."));
+#ifndef WIN32
+        int nDataDirFlags = O_RDONLY;
+#ifdef O_DIRECTORY
+        nDataDirFlags |= O_DIRECTORY;
+#endif
+        int nDataDir = open(GetDataDir().string().c_str(), nDataDirFlags);
+        if (nDataDir == -1)
+            return InitError(_("Unable to sync the data directory before reindex; the existing block index was left untouched."));
+        int nDataDirSync = fsync(nDataDir);
+        close(nDataDir);
+        if (nDataDirSync != 0)
+            return InitError(_("Unable to sync the data directory before reindex; the existing block index was left untouched."));
+#endif
+        if (boost::filesystem::exists(pathBlockIndex))
+        {
+            boost::filesystem::path pathBackup = GetDataDir() /
+                (string("blkindex.dat.backup.") + strprintf("%"PRI64d, GetTime()));
+            try
+            {
+                boost::filesystem::copy_file(pathBlockIndex, pathBackup);
+            }
+            catch (const boost::filesystem::filesystem_error& e)
+            {
+                return InitError(strprintf(_("Unable to back up blkindex.dat to %s: %s"), pathBackup.string().c_str(), e.what()));
+            }
+            printf("Backed up block index to %s\n", pathBackup.string().c_str());
+            if (!bitdb.RemoveDb("blkindex.dat"))
+                return InitError(_("Unable to remove the old block index after backing it up. The original remains available."));
+        }
+        printf("Reindexing from %u numbered block files; full validation may take a long time.\n",
+               (unsigned int)vReindexBlockFiles.size());
+    }
+
     if (GetBoolArg("-loadblockindextest"))
     {
         CTxDB txdb("r");
@@ -717,7 +868,7 @@ bool AppInit2()
     {
         string strMatch = mapArgs["-printblock"];
         int nFound = 0;
-        for (map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.begin(); mi != mapBlockIndex.end(); ++mi)
+        for (BlockIndexMap::iterator mi = mapBlockIndex.begin(); mi != mapBlockIndex.end(); ++mi)
         {
             uint256 hash = (*mi).first;
             if (strncmp(hash.ToString().c_str(), strMatch.c_str(), strMatch.size()) == 0)
@@ -821,6 +972,49 @@ bool AppInit2()
 
     // ********************************************************* Step 9: import blocks
 
+    if (fReindex)
+    {
+        for (unsigned int i = 0; i < vReindexBlockFiles.size() && !fRequestShutdown; ++i)
+        {
+            const string strBlockFile = vReindexBlockFiles[i].string();
+            unsigned int nBlockFile = 0;
+            if (!GetNumberedBlockDataFile(vReindexBlockFiles[i], nBlockFile))
+                return InitError(strprintf(_("Invalid numbered block file %s"), strBlockFile.c_str()));
+            FILE* file = fopen(strBlockFile.c_str(), "rb");
+            if (!file)
+                return InitError(strprintf(_("Unable to open block data file %s"), strBlockFile.c_str()));
+            if (!LoadExternalBlockFile(file, true, nBlockFile))
+                return InitError(strprintf(_("Block import from %s was incomplete or contained no valid new blocks. The reindex marker and block-index backup were preserved."), strBlockFile.c_str()));
+            printf("Reindex progress: file %u/%u, best height %d\n",
+                   i + 1, (unsigned int)vReindexBlockFiles.size(), nBestHeight);
+        }
+        if (fRequestShutdown)
+            return false;
+        if (!pindexBest || nBestHeight == 0)
+            return InitError(_("Reindex did not restore any blocks beyond genesis. The block data files may be incomplete; the block-index backup was preserved."));
+        if (fReindexExpectedTip)
+        {
+            BlockIndexMap::iterator expected = mapBlockIndex.find(hashReindexExpectedTip);
+            if (expected == mapBlockIndex.end())
+                return InitError(_("Reindex did not restore the best block recorded in wallet.dat. The block data files may be incomplete; the reindex marker and block-index backup were preserved."));
+            CBlockIndex* pindex = pindexBest;
+            while (pindex && pindex != expected->second)
+                pindex = pindex->pprev;
+            if (!pindex)
+                return InitError(_("The wallet's recorded best block is not on the rebuilt active chain. The reindex marker and block-index backup were preserved."));
+        }
+        printf("Block index rebuild complete at height %d.\n", nBestHeight);
+        try
+        {
+            if (!boost::filesystem::remove(pathReindexMarker))
+                return InitError(_("Unable to clear the reindex progress marker."));
+        }
+        catch (const boost::filesystem::filesystem_error& e)
+        {
+            return InitError(strprintf(_("Unable to clear the reindex progress marker: %s"), e.what()));
+        }
+    }
+
     if (mapArgs.count("-loadblock"))
     {
         uiInterface.InitMessage(_("Importing blockchain data file."));
@@ -834,13 +1028,13 @@ bool AppInit2()
 	exit(0);
     }
 
-    filesystem::path pathBootstrap = GetDataDir() / "bootstrap.dat";
-    if (filesystem::exists(pathBootstrap)) {
+    boost::filesystem::path pathBootstrap = GetDataDir() / "bootstrap.dat";
+    if (boost::filesystem::exists(pathBootstrap)) {
         uiInterface.InitMessage(_("Importing bootstrap blockchain data file."));
 
         FILE *file = fopen(pathBootstrap.string().c_str(), "rb");
         if (file) {
-            filesystem::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
+            boost::filesystem::path pathBootstrapOld = GetDataDir() / "bootstrap.dat.old";
             LoadExternalBlockFile(file);
             RenameOver(pathBootstrap, pathBootstrapOld);
         }

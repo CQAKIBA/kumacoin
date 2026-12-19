@@ -232,6 +232,13 @@
       </spacer>
      </item>
      <item>
+      <widget class="QLabel" name="networkChainSummary">
+       <property name="textInteractionFlags">
+        <set>Qt::TextSelectableByMouse</set>
+       </property>
+      </widget>
+     </item>
+     <item>
       <widget class="QFrame" name="frame_3">
        <property name="minimumSize">
         <size>
@@ -240,9 +247,34 @@
         </size>
        </property>
        <property name="styleSheet">
-        <string notr="true">background-image: url(:/icons/KumaCoin256);background-repeat:none;background-position:bottom center;
-</string>
+        <string notr="true">QFrame#frame_3 { background-image: url(:/icons/KumaCoin256); background-repeat: none; background-position: bottom center; }</string>
        </property>
+       <layout class="QVBoxLayout" name="logoOverlayLayout">
+        <property name="leftMargin"><number>0</number></property>
+        <property name="bottomMargin"><number>8</number></property>
+        <item alignment="Qt::AlignLeft|Qt::AlignBottom">
+         <widget class="QLabel" name="unofficialLabel">
+          <property name="font">
+           <font><family>MS P Gothic</family><pointsize>9</pointsize></font>
+          </property>
+          <property name="textFormat"><enum>Qt::PlainText</enum></property>
+          <property name="styleSheet">
+           <string notr="true">QLabel#unofficialLabel { background-color: rgba(255, 255, 255, 185); color: #151515; padding: 5px; }</string>
+          </property>
+          <property name="text">
+           <string notr="true">　　　　　／/
+　　　／　 /
+　　 //⌒)∩＿＿∩　　Unofficial Version
+　　/.|　.| ノ　　　　　ヽ
+　 /　|　| 　●　　　● | 　Don't trust,
+　/ 　|　彡　　( _●_)　ミ            　Verify
+ /　　|　ヽ　　  |∪|　　/＿
+/／　│　　　  ヽノ　　＼／
+"￣￣￣￣￣￣￣（..ノ</string>
+          </property>
+         </widget>
+        </item>
+       </layout>
       </widget>
      </item>
     </layout>
@@ -318,6 +350,16 @@
          </widget>
         </item>
        </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="ipv6RouteWarning">
+       <property name="text">
+        <string>IPv6 warning: Router-advertised address detected. No IPv6 default route is available.</string>
+       </property>
+       <property name="wordWrap">
+        <bool>true</bool>
+       </property>
       </widget>
      </item>
      <item>

@@ -1,3 +1,5 @@
+#include <QMimeData>
+#include <QStandardPaths>
 /*
  * Qt4 bitcoin GUI.
  *
@@ -35,6 +37,7 @@
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMenu>
+#include <QActionGroup>
 #include <QIcon>
 #include <QTabWidget>
 #include <QVBoxLayout>
@@ -50,8 +53,12 @@
 #include <QDateTime>
 #include <QMovie>
 #include <QFileDialog>
+#include <QFile>
+#include <QSaveFile>
+#include <QFileInfo>
 #include <QDesktopServices>
 #include <QTimer>
+#include <QThread>
 #include <QDragEnterEvent>
 #include <QUrl>
 #include <QStyle>
@@ -62,10 +69,58 @@ extern CWallet* pwalletMain;
 extern unsigned int nTargetSpacing;
 double GetPoSKernelPS();
 
+class StakeWeightWorker : public QThread
+{
+public:
+    explicit StakeWeightWorker(QObject *parent) :
+        QThread(parent), wallet(0), weight(0), networkWeight(0), locked(false),
+        searching(false), ready(false), nextCalculation(0) {}
+
+    CWallet *wallet;
+    quint64 weight;
+    quint64 networkWeight;
+    bool locked;
+    bool searching;
+    bool ready;
+    qint64 nextCalculation;
+
+protected:
+    void run() try
+    {
+        ready = false;
+        weight = networkWeight = 0;
+        searching = false;
+        {
+            LOCK(cs_main);
+            if(IsInitialBlockDownload() || nBestHeight < GetNumBlocksOfPeers())
+                return;
+        }
+        locked = wallet->IsLocked();
+        if(!locked)
+        {
+            uint64_t minimum = 0, maximum = 0, total = 0;
+            wallet->GetStakeWeight(*wallet, minimum, maximum, total);
+            weight = total;
+            if(weight)
+            {
+                LOCK(cs_main);
+                networkWeight = GetPoSKernelPS();
+                searching = nLastCoinStakeSearchInterval != 0;
+            }
+        }
+        ready = true;
+    }
+    catch(std::exception &e)
+    {
+        PrintExceptionContinue(&e, "StakeWeightWorker");
+    }
+};
+
 BitcoinGUI::BitcoinGUI(QWidget *parent):
     QMainWindow(parent),
     clientModel(0),
     walletModel(0),
+    stakeWeightWorker(new StakeWeightWorker(this)),
     encryptWalletAction(0),
     changePassphraseAction(0),
     aboutQtAction(0),
@@ -74,7 +129,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     rpcConsole(0)
 {
     resize(850, 550);
-    setWindowTitle(tr("KumaCoin") + " - " + tr("Wallet"));
+    setWindowTitle(QStringLiteral("KumaCoin (unofficial mod) - ") + tr("Wallet"));
 #ifndef Q_OS_MAC
     qApp->setWindowIcon(QIcon(":icons/bitcoin"));
     setWindowIcon(QIcon(":icons/bitcoin"));
@@ -148,6 +203,10 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
 
     if (GetBoolArg("-staking", true))
     {
+        connect(stakeWeightWorker, &QThread::finished, this, [this]() {
+            stakeWeightWorker->nextCalculation = GetTimeMillis() + 30000;
+            updateStakingIcon();
+        });
         QTimer *timerStakingIcon = new QTimer(labelStakingIcon);
         connect(timerStakingIcon, SIGNAL(timeout()), this, SLOT(updateStakingIcon()));
         timerStakingIcon->start(30 * 1000);
@@ -196,6 +255,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
 
 BitcoinGUI::~BitcoinGUI()
 {
+    stakeWeightWorker->wait();
     if(trayIcon) // Hide tray icon, as deleting will let it linger until quit (on Ubuntu)
         trayIcon->hide();
 #ifdef Q_OS_MAC
@@ -313,12 +373,32 @@ void BitcoinGUI::createMenuBar()
     settings->addAction(changePassphraseAction);
     settings->addSeparator();
     settings->addAction(optionsAction);
+    autoHistoryAction = settings->addAction(tr("履歴を自動更新"));
+    autoHistoryAction->setCheckable(true);
+    autoHistoryAction->setEnabled(false);
+    connect(autoHistoryAction, SIGNAL(toggled(bool)), this, SLOT(setAutomaticHistory(bool)));
+    QMenu *miningHistoryMenu = settings->addMenu(tr("採掘履歴を読み込む"));
+    miningHistoryActions = new QActionGroup(miningHistoryMenu);
+    const int days[] = {1, 7, 30, 180, 365, 0};
+    const QString periods[] = {tr("24時間"), tr("7日"), tr("30日"), tr("6か月"), tr("1年"), tr("すべて")};
+    for(int i = 0; i < 6; ++i)
+    {
+        QAction *action = miningHistoryMenu->addAction(periods[i]);
+        action->setData(days[i]);
+        action->setCheckable(true);
+        miningHistoryActions->addAction(action);
+    }
+    miningHistoryActions->setEnabled(false);
+    connect(miningHistoryActions, SIGNAL(triggered(QAction*)), this, SLOT(setMiningHistoryPeriod(QAction*)));
 
     QMenu *help = appMenuBar->addMenu(tr("&Help"));
     help->addAction(openRPCConsoleAction);
     help->addSeparator();
     help->addAction(aboutAction);
     help->addAction(aboutQtAction);
+    refreshHistoryAction = appMenuBar->addAction(tr("履歴更新"));
+    refreshHistoryAction->setEnabled(false);
+    connect(refreshHistoryAction, SIGNAL(triggered()), this, SLOT(refreshWalletHistory()));
 }
 
 void BitcoinGUI::createToolBars()
@@ -380,6 +460,27 @@ void BitcoinGUI::setClientModel(ClientModel *clientModel)
 void BitcoinGUI::setWalletModel(WalletModel *walletModel)
 {
     this->walletModel = walletModel;
+    if(!walletModel)
+    {
+        stakeWeightWorker->wait();
+        stakeWeightWorker->wallet = 0;
+        stakeWeightWorker->ready = false;
+    }
+    else
+        updateStakingIcon();
+    autoHistoryAction->setEnabled(walletModel != 0);
+    miningHistoryActions->setEnabled(walletModel != 0);
+    if(walletModel)
+    {
+        TransactionTableModel *history = walletModel->getTransactionTableModel();
+        const bool blocked = autoHistoryAction->blockSignals(true);
+        autoHistoryAction->setChecked(history->historyAutoUpdate());
+        autoHistoryAction->blockSignals(blocked);
+        foreach(QAction *action, miningHistoryActions->actions())
+            action->setChecked(action->data().toInt() == history->miningHistoryDays());
+        connect(history, SIGNAL(historyUpdateStateChanged()), this, SLOT(updateHistoryAction()));
+    }
+    updateHistoryAction();
     if(walletModel)
     {
         // Report errors from wallet thread
@@ -404,6 +505,95 @@ void BitcoinGUI::setWalletModel(WalletModel *walletModel)
         // Ask for passphrase if needed
         connect(walletModel, SIGNAL(requireUnlock()), this, SLOT(unlockWallet()));
     }
+}
+
+void BitcoinGUI::refreshWalletHistory()
+{
+    if(walletModel)
+        walletModel->getTransactionTableModel()->refreshHistory();
+}
+
+void BitcoinGUI::updateHistoryAction()
+{
+    TransactionTableModel *history = walletModel ? walletModel->getTransactionTableModel() : 0;
+    refreshHistoryAction->setEnabled(history && !history->historyUpdateBusy());
+    refreshHistoryAction->setText(history ? history->historyUpdateText() : tr("履歴更新"));
+}
+
+static bool SaveHistorySetting(const QByteArray &key, int value)
+{
+    const boost::filesystem::path path = GetConfigFile();
+#ifdef WIN32
+    const QString filename = QString::fromStdWString(path.wstring());
+#else
+    const QString filename = QFile::decodeName(path.string().c_str());
+#endif
+    QByteArray existing;
+    if(QFileInfo(filename).exists())
+    {
+        QFile input(filename);
+        if(!input.open(QIODevice::ReadOnly))
+            return false;
+        existing = input.readAll();
+        if(input.error() != QFile::NoError)
+            return false;
+    }
+
+    const QByteArray newline = existing.contains("\r\n") ? "\r\n" : "\n";
+    QByteArray output = key + '=' + QByteArray::number(value) + newline;
+    bool global = true;
+    const QList<QByteArray> lines = existing.split('\n');
+    for(int i = 0; i < lines.size(); ++i)
+    {
+        const QByteArray &line = lines.at(i);
+        const QByteArray trimmed = line.trimmed();
+        if(trimmed.startsWith('['))
+            global = false;
+        const int equals = trimmed.indexOf('=');
+        if(global && equals >= 0 && trimmed.left(equals).trimmed() == key)
+            continue;
+        output += line;
+        if(i + 1 < lines.size())
+            output += '\n';
+    }
+
+    QSaveFile file(filename);
+    return file.open(QIODevice::WriteOnly) && file.write(output) == output.size() && file.commit();
+}
+
+void BitcoinGUI::setAutomaticHistory(bool enabled)
+{
+    if(!walletModel)
+        return;
+    TransactionTableModel *history = walletModel->getTransactionTableModel();
+    if(!SaveHistorySetting("historyautoupdate", enabled ? 1 : 0))
+    {
+        const bool blocked = autoHistoryAction->blockSignals(true);
+        autoHistoryAction->setChecked(history->historyAutoUpdate());
+        autoHistoryAction->blockSignals(blocked);
+        QMessageBox::warning(this, tr("履歴更新"), tr("kumacoin.conf に設定を保存できませんでした。"));
+        return;
+    }
+    history->setHistoryAutoUpdate(enabled);
+}
+
+void BitcoinGUI::setMiningHistoryPeriod(QAction *action)
+{
+    if(!walletModel)
+        return;
+    TransactionTableModel *history = walletModel->getTransactionTableModel();
+    const int days = action->data().toInt();
+    if(days == history->miningHistoryDays())
+        return;
+    if(!SaveHistorySetting("mininghistorydays", days))
+    {
+        foreach(QAction *previous, miningHistoryActions->actions())
+            if(previous->data().toInt() == history->miningHistoryDays())
+                previous->setChecked(true);
+        QMessageBox::warning(this, tr("履歴更新"), tr("kumacoin.conf に設定を保存できませんでした。"));
+        return;
+    }
+    history->setMiningHistoryDays(days);
 }
 
 void BitcoinGUI::createTrayIcon()
@@ -487,6 +677,9 @@ void BitcoinGUI::setNumConnections(int count)
 
 void BitcoinGUI::setNumBlocks(int count, int nTotalBlocks)
 {
+    if(clientModel)
+        overviewPage->setChainSummary(count, nTotalBlocks, clientModel->getLastBlockDate());
+
     // don't show / hide progress bar and its label if we have no connection to the network
     if (!clientModel || clientModel->getNumConnections() == 0)
     {
@@ -653,19 +846,24 @@ void BitcoinGUI::incomingTransaction(const QModelIndex & parent, int start, int 
     if(!walletModel || !clientModel)
         return;
     TransactionTableModel *ttm = walletModel->getTransactionTableModel();
-    qint64 amount = ttm->index(start, TransactionTableModel::Amount, parent)
-                    .data(Qt::EditRole).toULongLong();
-    if(!clientModel->inInitialBlockDownload())
+    if(ttm->isRefreshing() || clientModel->inInitialBlockDownload())
+        return;
+
+    const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() / 1000 - 24 * 60 * 60;
+    for(int row = start; row <= end; ++row)
     {
-        // On new transaction, make an info balloon
-        // Unless the initial block download is in progress, to prevent balloon-spam
-        QString date = ttm->index(start, TransactionTableModel::Date, parent)
+        if(!ttm->isRecentPayment(row, cutoff))
+            continue;
+
+        const qint64 amount = ttm->index(row, TransactionTableModel::Amount, parent)
+                                .data(Qt::EditRole).toLongLong();
+        QString date = ttm->index(row, TransactionTableModel::Date, parent)
                         .data().toString();
-        QString type = ttm->index(start, TransactionTableModel::Type, parent)
+        QString type = ttm->index(row, TransactionTableModel::Type, parent)
                         .data().toString();
-        QString address = ttm->index(start, TransactionTableModel::ToAddress, parent)
+        QString address = ttm->index(row, TransactionTableModel::ToAddress, parent)
                         .data().toString();
-        QIcon icon = qvariant_cast<QIcon>(ttm->index(start,
+        QIcon icon = qvariant_cast<QIcon>(ttm->index(row,
                             TransactionTableModel::ToAddress, parent)
                         .data(Qt::DecorationRole));
 
@@ -680,6 +878,7 @@ void BitcoinGUI::incomingTransaction(const QModelIndex & parent, int start, int 
                               .arg(BitcoinUnits::formatWithUnit(walletModel->getOptionsModel()->getDisplayUnit(), amount, true))
                               .arg(type)
                               .arg(address), icon);
+        break;
     }
 }
 
@@ -833,7 +1032,7 @@ void BitcoinGUI::encryptWallet(bool status)
 
 void BitcoinGUI::backupWallet()
 {
-    QString saveDir = QDesktopServices::storageLocation(QDesktopServices::DocumentsLocation);
+    QString saveDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     QString filename = QFileDialog::getSaveFileName(this, tr("Backup Wallet"), saveDir, tr("Wallet Data (*.dat)"));
     if(!filename.isEmpty()) {
         if(!walletModel->backupWallet(filename)) {
@@ -891,13 +1090,45 @@ void BitcoinGUI::toggleHidden()
 
 void BitcoinGUI::updateStakingIcon()
 {
-    uint64_t nMinWeight = 0, nMaxWeight = 0, nWeight = 0;
-    if (pwalletMain)
-        pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
+    if(!walletModel || !clientModel || !pwalletMain || !GetBoolArg("-staking", true))
+        return;
 
-    if (nLastCoinStakeSearchInterval && nWeight)
+    bool offline;
     {
-        uint64_t nNetworkWeight = GetPoSKernelPS();
+        TRY_LOCK(cs_vNodes, nodesLock);
+        if(!nodesLock)
+            return;
+        offline = vNodes.empty();
+    }
+    bool syncing;
+    {
+        TRY_LOCK(cs_main, chainLock);
+        if(!chainLock)
+            return;
+        syncing = IsInitialBlockDownload() || nBestHeight < GetNumBlocksOfPeers();
+    }
+
+    if(offline || syncing)
+    {
+        labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
+        labelStakingIcon->setToolTip(offline ? tr("Not staking because wallet is offline") :
+                                             tr("Not staking because wallet is syncing"));
+        if(!stakeWeightWorker->isRunning())
+        {
+            stakeWeightWorker->ready = false;
+            stakeWeightWorker->nextCalculation = 0;
+        }
+        return;
+    }
+
+    if(stakeWeightWorker->isRunning())
+        return;
+
+    const bool ready = stakeWeightWorker->ready;
+    const quint64 nWeight = stakeWeightWorker->weight;
+    const quint64 nNetworkWeight = stakeWeightWorker->networkWeight;
+    if(ready && stakeWeightWorker->searching && nWeight)
+    {
         unsigned nEstimateTime = nTargetSpacing * nNetworkWeight / nWeight;
 
         QString text;
@@ -924,15 +1155,21 @@ void BitcoinGUI::updateStakingIcon()
     else
     {
         labelStakingIcon->setPixmap(QIcon(":/icons/staking_off").pixmap(STATUSBAR_ICONSIZE,STATUSBAR_ICONSIZE));
-        if (pwalletMain && pwalletMain->IsLocked())
+        if(!ready)
+            labelStakingIcon->setToolTip(tr("Calculating staking weight"));
+        else if (stakeWeightWorker->locked)
             labelStakingIcon->setToolTip(tr("Not staking because wallet is locked"));
-        else if (vNodes.empty())
-            labelStakingIcon->setToolTip(tr("Not staking because wallet is offline"));
-        else if (IsInitialBlockDownload())
-            labelStakingIcon->setToolTip(tr("Not staking because wallet is syncing"));
         else if (!nWeight)
             labelStakingIcon->setToolTip(tr("Not staking because you don't have mature coins"));
         else
             labelStakingIcon->setToolTip(tr("Not staking"));
+    }
+
+    const qint64 now = GetTimeMillis();
+    if(now >= stakeWeightWorker->nextCalculation)
+    {
+        stakeWeightWorker->nextCalculation = now + 30000;
+        stakeWeightWorker->wallet = pwalletMain;
+        stakeWeightWorker->start();
     }
 }

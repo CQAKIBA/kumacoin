@@ -6,11 +6,15 @@
 
 #include "main.h"
 #include "wallet.h"
+#include <algorithm>
 #include "walletdb.h"
 #include "crypter.h"
 #include "ui_interface.h"
 #include "base58.h"
 #include "kernel.h"
+#include "chainlocktiming.h"
+#include "stakeworktiming.h"
+#include "stakemodifierindex.h"
 
 #include <boost/algorithm/string.hpp>
 
@@ -789,7 +793,22 @@ void CWalletTx::AddSupportingTransactions(CTxDB& txdb)
 
 bool CWalletTx::WriteToDisk()
 {
-    return CWalletDB(pwallet->strWalletFile).WriteTx(GetHash(), *this);
+    const int64 started = GetTimeMillis();
+    const uint256 hash = GetHash();
+    int64 opened, written;
+    bool ok;
+    {
+        CWalletDB db(pwallet->strWalletFile);
+        opened = GetTimeMillis();
+        ok = db.WriteTx(hash, *this);
+        written = GetTimeMillis();
+    }
+    const int64 finished = GetTimeMillis();
+    if(!ok || finished - started >= 50)
+        printf("sync-wallet-write tx=%s ok=%d open_ms=%"PRId64" write_ms=%"PRId64" close_ms=%"PRId64" total_ms=%"PRId64"\n",
+               hash.ToString().substr(0,20).c_str(), (int)ok, opened - started,
+               written - opened, finished - written, finished - started);
+    return ok;
 }
 
 // Scan the block chain (starting in pindexStart) for transactions
@@ -1317,7 +1336,7 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64> >& vecSend, CW
         CTxDB txdb("r");
         {
             nFeeRet = nTransactionFee;
-            loop
+            for (;;)
             {
                 wtxNew.vin.clear();
                 wtxNew.vout.clear();
@@ -1490,12 +1509,20 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
     // Should not be adjusted if you don't understand the consequences
     static unsigned int nStakeSplitAge = (60 * 60 * 24 * 30);
 	const CBlockIndex* pIndex0 = GetLastBlockIndex(pindexBest, false);
-    int64 nCombineThreshold = 833 * COIN;
 
     CBigNum bnTargetPerCoinDay;
     bnTargetPerCoinDay.SetCompact(nBits);
 
-    LOCK2(cs_main, cs_wallet);
+    StakeWorkTiming profile;
+    StakeModifierIndex modifierIndex;
+    ChainLockTiming timing("create-coinstake");
+    const auto initialLockStarted = StakeWorkTiming::Clock::now();
+    CCriticalBlock criticalblock1(cs_main, "cs_main", __FILE__, __LINE__);
+    timing.acquiredChain();
+    CCriticalBlock criticalblock2(cs_wallet, "cs_wallet", __FILE__, __LINE__);
+    timing.acquiredSecondary();
+    profile.lockWait = StakeWorkTiming::micros(initialLockStarted);
+    profile.walletTxs = mapWallet.size();
     txNew.vin.clear();
     txNew.vout.clear();
     // Mark coin stake transaction
@@ -1503,7 +1530,8 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
     scriptEmpty.clear();
     txNew.vout.push_back(CTxOut(0, scriptEmpty));
     // Choose coins to use
-    int64 nBalance = GetBalance();
+    int64 nBalance = StakeWorkTiming::measure(profile.balance, [&]() { return GetBalance(); });
+    const int64 nCombineThreshold = std::max<int64>(833 * COIN, nBalance / (40 * 24));
     int64_t nReserveBalance = 0;
     if (mapArgs.count("-reservebalance") && !ParseMoney(mapArgs["-reservebalance"], nReserveBalance))
         return error("CreateCoinStake : invalid reserve balance amount");
@@ -1513,48 +1541,170 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
     set<pair<const CWalletTx*,unsigned int> > setCoins;
     vector<const CWalletTx*> vwtxPrev;
     int64 nValueIn = 0;
-    if (!SelectCoins(nBalance - nReserveBalance, txNew.nTime, setCoins, nValueIn))
+    if (!StakeWorkTiming::measure(profile.selection, [&]() {
+        return SelectCoins(nBalance - nReserveBalance, txNew.nTime, setCoins, nValueIn);
+    }))
         return false;
+    profile.selected = setCoins.size();
 
     if (setCoins.empty())
         return false;
 
+    // Keep stable identities so the selected wallet entries can be refreshed
+    // after the expensive kernel search temporarily releases the global locks.
+    typedef pair<uint256, unsigned int> SelectedCoin;
+    vector<SelectedCoin> vSelectedCoins;
+    struct KernelModifier
+    {
+        uint64 value;
+        int height;
+        int64 time;
+    };
+    // A search stops if the chain tip changes while the locks are released.
+    // Successful lookups can be reused for every output from this block.
+    std::map<uint256, KernelModifier> modifierCache;
+    {
+        StakeWorkTiming::Phase snapshotPhase(profile.snapshot);
+        BOOST_FOREACH(PAIRTYPE(const CWalletTx*, unsigned int) pcoin, setCoins)
+            vSelectedCoins.push_back(make_pair(pcoin.first->GetHash(), pcoin.second));
+    }
+
     int64 nCredit = 0;
     CScript scriptPubKeyKernel;
-    BOOST_FOREACH(PAIRTYPE(const CWalletTx*, unsigned int) pcoin, setCoins)
+    BOOST_FOREACH(const SelectedCoin& selected, vSelectedCoins)
     {
+        ++profile.candidates;
+        map<uint256, CWalletTx>::iterator walletCoin = mapWallet.find(selected.first);
+        if (walletCoin == mapWallet.end() || selected.second >= walletCoin->second.vout.size() ||
+            walletCoin->second.IsSpent(selected.second))
+        {
+            ++profile.staleCoins;
+            continue;
+        }
+        const CWalletTx* pWalletTxSnapshot = &walletCoin->second;
+
+        const auto dbStarted = StakeWorkTiming::Clock::now();
         CTxDB txdb("r");
         CTxIndex txindex;
-        if (!txdb.ReadTxIndex(pcoin.first->GetHash(), txindex))
+        const bool indexed = txdb.ReadTxIndex(selected.first, txindex);
+        profile.db += StakeWorkTiming::micros(dbStarted);
+        if (!indexed)
+        {
+            ++profile.missingIndexes;
             continue;
+        }
 
         // Read block header
         CBlock block;
-        if (!block.ReadFromDisk(txindex.pos.nFile, txindex.pos.nBlockPos, false))
+        if (!StakeWorkTiming::measure(profile.header, [&]() {
+            return block.ReadFromDisk(txindex.pos.nFile, txindex.pos.nBlockPos, false);
+        }))
+        {
+            ++profile.unreadableHeaders;
             continue;
+        }
         static int nMaxStakeSearchInterval = 60;
 		
 		// printf(">> block.GetBlockTime() = %"PRI64d", nStakeMinAge = %d, txNew.nTime = %d\n", block.GetBlockTime(), nStakeMinAge,txNew.nTime); 
         if (block.GetBlockTime() + nStakeMinAge > txNew.nTime - nMaxStakeSearchInterval)
+        {
+            ++profile.immatureCoins;
             continue; // only count coins meeting min age requirement
+        }
+
+        KernelModifier modifier = {};
+        if (!StakeWorkTiming::measure(profile.modifier, [&]() {
+            const uint256 sourceBlock = block.GetHash();
+            ++profile.modifierLookups;
+            const auto cached = modifierCache.find(sourceBlock);
+            if (cached != modifierCache.end())
+            {
+                ++profile.modifierHits;
+                modifier = cached->second;
+                return true;
+            }
+            if (!StakeWorkTiming::measure(profile.modifierResolve, [&]() {
+                return modifierIndex.lookup(sourceBlock, modifier.value, modifier.height, modifier.time);
+            }))
+                return false;
+            modifierCache.emplace(sourceBlock, modifier);
+            return true;
+        }))
+        {
+            ++profile.missingModifiers;
+            continue;
+        }
+
+        CWalletTx txPrev = StakeWorkTiming::measure(profile.snapshot, [&]() { return *pWalletTxSnapshot; });
+        const CBlockIndex* pindexSearchTip = pindexBest;
 
         bool fKernelFound = false;
+        unsigned int nKernelTimeOffset = 0;
+        // Kernel search is CPU-bound and can span many seconds. Do not hold
+        // cs_main/cs_wallet while hashing; the chain and wallet are checked
+        // again before using a found kernel.
+        criticalblock2.Leave();
+        criticalblock1.Leave();
+        timing.releasedChain();
+        ++profile.kernelCandidates;
+        const auto kernelStarted = StakeWorkTiming::Clock::now();
         for (unsigned int n=0; n<min(nSearchInterval,(int64)nMaxStakeSearchInterval) && !fKernelFound && !fShutdown; n++)
         {
 			// printf(">> In.....\n");
             // Search backward in time from the given txNew timestamp 
             // Search nSearchInterval seconds back up to nMaxStakeSearchInterval
+            ++profile.kernelTrials;
             uint256 hashProofOfStake = 0;
-            COutPoint prevoutStake = COutPoint(pcoin.first->GetHash(), pcoin.second);
-            if (CheckStakeKernelHash(nBits, block, txindex.pos.nTxPos - txindex.pos.nBlockPos, *pcoin.first, prevoutStake, txNew.nTime - n, hashProofOfStake))
+            COutPoint prevoutStake = COutPoint(txPrev.GetHash(), selected.second);
+            if (CheckStakeKernelHash(nBits, block, txindex.pos.nTxPos - txindex.pos.nBlockPos, txPrev, prevoutStake, txNew.nTime - n,
+                modifier.value, modifier.height, modifier.time, hashProofOfStake))
             {
-               // Found a kernel
+                ++profile.kernelHits;
+                fKernelFound = true;
+                nKernelTimeOffset = n;
+                break;
+            }
+        }
+        profile.finishKernelSearch(kernelStarted);
+        const auto reacquireStarted = StakeWorkTiming::Clock::now();
+        timing.waitingForChain();
+        criticalblock1.Enter("cs_main", __FILE__, __LINE__);
+        timing.acquiredChain();
+        criticalblock2.Enter("cs_wallet", __FILE__, __LINE__);
+        timing.acquiredSecondary();
+        profile.lockWait += StakeWorkTiming::micros(reacquireStarted);
+
+        // The search used the old chain tip and a copy of just this output.
+        if (pindexBest != pindexSearchTip)
+        {
+            profile.result = "tip-changed";
+            return false;
+        }
+        if (fShutdown)
+            return false;
+        if (!fKernelFound)
+            continue;
+
+        const CWalletTx* pWalletTx = NULL;
+        {
+            StakeWorkTiming::Phase recheckPhase(profile.recheck);
+            ++profile.rechecked;
+            map<uint256, CWalletTx>::const_iterator current = mapWallet.find(selected.first);
+            if (current == mapWallet.end() || selected.second >= current->second.vout.size() ||
+                current->second.IsSpent(selected.second))
+                continue;
+            pWalletTx = &current->second;
+        }
+
+        if (fKernelFound)
+        {
+                // Found a kernel
                 if (fDebug && GetBoolArg("-printcoinstake"))
                     printf("CreateCoinStake : kernel found\n");
                 vector<valtype> vSolutions;
                 txnouttype whichType;
                 CScript scriptPubKeyOut;
-                scriptPubKeyKernel = pcoin.first->vout[pcoin.second].scriptPubKey;
+                scriptPubKeyKernel = pWalletTx->vout[selected.second].scriptPubKey;
                 if (!Solver(scriptPubKeyKernel, whichType, vSolutions))
                 {
                     if (fDebug && GetBoolArg("-printcoinstake"))
@@ -1584,13 +1734,13 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                 else
                     scriptPubKeyOut = scriptPubKeyKernel;
 
-                txNew.nTime -= n; 
-                txNew.vin.push_back(CTxIn(pcoin.first->GetHash(), pcoin.second));
-                nCredit += pcoin.first->vout[pcoin.second].nValue;
+                txNew.nTime -= nKernelTimeOffset;
+                txNew.vin.push_back(CTxIn(pWalletTx->GetHash(), selected.second));
+                nCredit += pWalletTx->vout[selected.second].nValue;
 
 				// printf(">> Wallet: CreateCoinStake: nCredit = %"PRI64d"\n", nCredit);
 
-                vwtxPrev.push_back(pcoin.first);
+                vwtxPrev.push_back(pWalletTx);
                 txNew.vout.push_back(CTxOut(0, scriptPubKeyOut));
                 if (block.GetBlockTime() + nStakeSplitAge > txNew.nTime && nCredit > nCombineThreshold)
                     txNew.vout.push_back(CTxOut(0, scriptPubKeyOut)); //split stake
@@ -1598,45 +1748,93 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                 if (fDebug && GetBoolArg("-printcoinstake"))
                     printf("CreateCoinStake : added kernel type=%d\n", whichType);
                 fKernelFound = true;
-                break;
-            }
         }
         if (fKernelFound || fShutdown)
             break; // if kernel is found stop searching
     }
-    if (nCredit == 0 || nCredit > nBalance - nReserveBalance)
-	{
-		// printf(">> Wallet: CreateCoinStake: nCredit = %"PRI64d", nBalance = %"PRI64d", nReserveBalance = %"PRI64d"\n", nCredit, nBalance, nReserveBalance);
-        return false;
-	}
 
-    BOOST_FOREACH(PAIRTYPE(const CWalletTx*, unsigned int) pcoin, setCoins)
+    if (nCredit == 0)
+        return false;
+
+    // The wallet may have changed while the kernel was searched without locks.
+    const int64 currentBalance = StakeWorkTiming::measure(profile.balance, [&]() { return GetBalance(); });
+    profile.combineThreshold = nCombineThreshold;
+    profile.combinePolicy = nCredit > currentBalance - nReserveBalance ? "reserve" :
+                            txNew.vout.size() == 2 ? "combine" : "split";
+    if (currentBalance <= nReserveBalance || nCredit > currentBalance - nReserveBalance)
+        return false;
+
+    if (txNew.vout.size() == 2)
     {
-        // Attempt to add more inputs
-        // Only add coins of the same key/address as kernel
-        if (txNew.vout.size() == 2 && ((pcoin.first->vout[pcoin.second].scriptPubKey == scriptPubKeyKernel || pcoin.first->vout[pcoin.second].scriptPubKey == txNew.vout[1].scriptPubKey))
-            && pcoin.first->GetHash() != txNew.vin[0].prevout.hash)
+        typedef pair<const CWalletTx*, unsigned int> StakeInput;
+        vector<StakeInput> combineCandidates;
+        profile.combineAttempted = true;
+        const auto filterStarted = StakeWorkTiming::Clock::now();
+        for (const SelectedCoin& selected : vSelectedCoins)
         {
-            // Stop adding more inputs if already too many inputs
-            if (txNew.vin.size() >= 100)
-                break;
-            // Stop adding more inputs if value is already pretty significant
-            if (nCredit > nCombineThreshold)
-                break;
-            // Stop adding inputs if reached reserve limit
-            if (nCredit + pcoin.first->vout[pcoin.second].nValue > nBalance - nReserveBalance)
-                break;
-            // Do not add additional significant input
-            if (pcoin.first->vout[pcoin.second].nValue > nCombineThreshold)
+            if (selected.first == txNew.vin[0].prevout.hash)
                 continue;
-            // Do not add input that is still too young
-            if (pcoin.first->nTime + nStakeMaxAge > txNew.nTime)
+            ++profile.rechecked;
+            const auto current = mapWallet.find(selected.first);
+            if (current == mapWallet.end() || selected.second >= current->second.vout.size() ||
+                current->second.IsSpent(selected.second))
                 continue;
-            txNew.vin.push_back(CTxIn(pcoin.first->GetHash(), pcoin.second));
-            nCredit += pcoin.first->vout[pcoin.second].nValue;
-            vwtxPrev.push_back(pcoin.first);
+
+            const CWalletTx& coin = current->second;
+            const CTxOut& output = coin.vout[selected.second];
+            if (output.scriptPubKey != scriptPubKeyKernel &&
+                output.scriptPubKey != txNew.vout[1].scriptPubKey)
+            {
+                ++profile.combineOtherScript;
+                continue;
+            }
+            ++profile.combineSameScript;
+            const int64 age = static_cast<int64>(txNew.nTime) - coin.nTime;
+            profile.combineOldestSeconds = std::max(profile.combineOldestSeconds, age);
+            const bool oldEnough = age >= nStakeMaxAge;
+            if (oldEnough)
+                ++profile.combineOldEnough;
+            else
+                ++profile.combineTooYoung;
+            const bool aboveLimit = output.nValue > nCombineThreshold;
+            if (aboveLimit)
+                ++profile.combineAboveLimit;
+            if (oldEnough && !aboveLimit)
+                combineCandidates.emplace_back(&coin, selected.second);
+        }
+        profile.combineFilter = StakeWorkTiming::micros(filterStarted);
+        profile.combineEligible = combineCandidates.size();
+
+        // Only the smallest candidates that can fit within the input limit need sorting.
+        const auto sortStarted = StakeWorkTiming::Clock::now();
+        const size_t maxInputs = 100;
+        const auto end = combineCandidates.begin() +
+            std::min(combineCandidates.size(), maxInputs - txNew.vin.size());
+        std::partial_sort(combineCandidates.begin(), end, combineCandidates.end(),
+            [](const StakeInput& left, const StakeInput& right) {
+                const int64 leftValue = left.first->vout[left.second].nValue;
+                const int64 rightValue = right.first->vout[right.second].nValue;
+                if (leftValue != rightValue)
+                    return leftValue < rightValue;
+                return left.first->nTime < right.first->nTime;
+            });
+        profile.combineSort = StakeWorkTiming::micros(sortStarted);
+        StakeWorkTiming::Phase addPhase(profile.combineAdd);
+        for (auto it = combineCandidates.begin(); it != end; ++it)
+        {
+            const StakeInput& coin = *it;
+            const int64 value = coin.first->vout[coin.second].nValue;
+            if (value > currentBalance - nReserveBalance - nCredit)
+                break;
+
+            txNew.vin.push_back(CTxIn(coin.first->GetHash(), coin.second));
+            nCredit += value;
+            vwtxPrev.push_back(coin.first);
+            ++profile.combineAdded;
         }
     }
+
+    StakeWorkTiming::Phase finalizePhase(profile.finalize);
     // Calculate coin age reward
     {
         uint64 nCoinAge;
@@ -1649,7 +1847,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
     }
 
     int64 nMinFee = 0;
-    loop
+    for (;;)
     {
         // Set output amount
         if (txNew.vout.size() == 3)
@@ -1688,6 +1886,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
     }
 
     // Successfully generated coinstake
+    profile.result = "stake";
     return true;
 }
 

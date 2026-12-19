@@ -7,6 +7,8 @@
 
 #include "alert.h"
 #include "checkpoints.h"
+#include "chainlocktiming.h"
+#include "stakeworktiming.h"
 #include "db.h"
 #include "net.h"
 #include "init.h" 
@@ -34,7 +36,7 @@ CCriticalSection cs_main;
 CTxMemPool mempool;
 unsigned int nTransactionsUpdated = 0;
 
-map<uint256, CBlockIndex*> mapBlockIndex;
+BlockIndexMap mapBlockIndex;
 set<pair<COutPoint, unsigned int> > setStakeSeen;
 uint256 hashGenesisBlock = hashGenesisBlockOfficial;
 static CBigNum bnProofOfWorkLimit(~uint256(0) >> 4);
@@ -530,7 +532,7 @@ int CMerkleTx::SetMerkleBranch(const CBlock* pblock)
     }
 
     // Is the tx in a block that's in the main chain
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashBlock);
+    BlockIndexMap::iterator mi = mapBlockIndex.find(hashBlock);
     if (mi == mapBlockIndex.end())
         return 0;
     CBlockIndex* pindex = (*mi).second;
@@ -845,7 +847,7 @@ int CMerkleTx::GetDepthInMainChain(CBlockIndex* &pindexRet) const
         return 0;
 
     // Find the block it claims to be in
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashBlock);
+    BlockIndexMap::iterator mi = mapBlockIndex.find(hashBlock);
     if (mi == mapBlockIndex.end())
         return 0;
     CBlockIndex* pindex = (*mi).second;
@@ -930,7 +932,7 @@ int CTxIndex::GetDepthInMainChain() const
     if (!block.ReadFromDisk(pos.nFile, pos.nBlockPos, false))
         return 0;
     // Find the block in the index
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(block.GetHash());
+    BlockIndexMap::iterator mi = mapBlockIndex.find(block.GetHash());
     if (mi == mapBlockIndex.end())
         return 0;
     CBlockIndex* pindex = (*mi).second;
@@ -1890,6 +1892,7 @@ bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex)
 
 bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
 {
+    const int64 connectStarted = GetTimeMillis();
     // Check it again in case a previous version let a bad block in
     if (!CheckBlock(!fJustCheck, !fJustCheck))
         return false;
@@ -1991,6 +1994,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
     if (fJustCheck)
         return true;
 
+    const int64 indexStarted = GetTimeMillis();
     // Write queued txindex changes
     for (map<uint256, CTxIndex>::iterator mi = mapQueuedChanges.begin(); mi != mapQueuedChanges.end(); ++mi)
     {
@@ -2018,9 +2022,16 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
             return error("ConnectBlock() : WriteBlockIndex failed");
     }
 
+    const int64 walletStarted = GetTimeMillis();
     // Watch for transactions paying to me
     BOOST_FOREACH(CTransaction& tx, vtx)
         SyncWithWallets(tx, this, true);
+
+    const int64 finished = GetTimeMillis();
+    if(finished - connectStarted >= 100 || pindex->nHeight % 128 == 0)
+        printf("sync-block-connect height=%d txs=%u check_inputs_ms=%"PRId64" index_update_ms=%"PRId64" wallet_sync_ms=%"PRId64" total_ms=%"PRId64"\n",
+               pindex->nHeight, (unsigned int)vtx.size(), indexStarted - connectStarted,
+               walletStarted - indexStarted, finished - walletStarted, finished - connectStarted);
 
     return true;
 }
@@ -2344,7 +2355,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos)
     if (!pindexNew)
         return error("AddToBlockIndex() : new CBlockIndex failed");
     pindexNew->phashBlock = &hash;
-    map<uint256, CBlockIndex*>::iterator miPrev = mapBlockIndex.find(hashPrevBlock);
+    BlockIndexMap::iterator miPrev = mapBlockIndex.find(hashPrevBlock);
     if (miPrev != mapBlockIndex.end())
     {
         pindexNew->pprev = (*miPrev).second;
@@ -2380,7 +2391,7 @@ bool CBlock::AddToBlockIndex(unsigned int nFile, unsigned int nBlockPos)
         return error("AddToBlockIndex() : Rejected by stake modifier checkpoint height=%d, modifier=0x%016"PRI64x, pindexNew->nHeight, nStakeModifier);
 
     // Add to mapBlockIndex
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.insert(make_pair(hash, pindexNew)).first;
+    BlockIndexMap::iterator mi = mapBlockIndex.insert(make_pair(hash, pindexNew)).first;
     if (pindexNew->IsProofOfStake())
         setStakeSeen.insert(make_pair(pindexNew->prevoutStake, pindexNew->nStakeTime));
     pindexNew->phashBlock = &((*mi).first);
@@ -2526,7 +2537,7 @@ bool CheckTxIn(const CTxIn& in, bool& fAvailable, int& nSpentBlockHeight, bool& 
     return true;
 }
 
-bool CBlock::AcceptBlock()
+bool CBlock::AcceptBlock(unsigned int nFile, unsigned int nBlockPos)
 {
     // Check for duplicate
     uint256 hash = GetHash();
@@ -2534,7 +2545,7 @@ bool CBlock::AcceptBlock()
         return error("AcceptBlock() : block already in mapBlockIndex");
 
     // Get prev block index
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashPrevBlock);
+    BlockIndexMap::iterator mi = mapBlockIndex.find(hashPrevBlock);
     if (mi == mapBlockIndex.end())
         return DoS(10, error("AcceptBlock() : prev block not found"));
     CBlockIndex* pindexPrev = (*mi).second;
@@ -2687,13 +2698,17 @@ bool CBlock::AcceptBlock()
         }
     }
 
-    // Write block to history file
-    if (!CheckDiskSpace(::GetSerializeSize(*this, SER_DISK, CLIENT_VERSION)))
-        return error("AcceptBlock() : out of disk space");
-    unsigned int nFile = -1;
-    unsigned int nBlockPos = 0;
-    if (!WriteToDisk(nFile, nBlockPos))
-        return error("AcceptBlock() : WriteToDisk failed");
+    // Keep an imported block at its existing position; only newly received
+    // blocks need to be appended to a history file.
+    if (nFile == 0 && nBlockPos == 0)
+    {
+        if (!CheckDiskSpace(::GetSerializeSize(*this, SER_DISK, CLIENT_VERSION)))
+            return error("AcceptBlock() : out of disk space");
+        if (!WriteToDisk(nFile, nBlockPos))
+            return error("AcceptBlock() : WriteToDisk failed");
+    }
+    else if (nFile == 0 || nBlockPos == 0)
+        return error("AcceptBlock() : invalid source block position");
     if (!AddToBlockIndex(nFile, nBlockPos))
         return error("AcceptBlock() : AddToBlockIndex failed");
 
@@ -2771,8 +2786,14 @@ void static PruneOrphanBlocks()
     mapOrphanBlocks.erase(hash);
 }
 
-bool ProcessBlock(CNode* pfrom, CBlock* pblock)
+bool ProcessBlock(CNode* pfrom, CBlock* pblock, unsigned int nFile, unsigned int nBlockPos)
 {
+    static int64 nSyncProgressStart = 0;
+    static int nSyncProgressStartHeight = 0;
+    static unsigned int nSyncBlocksAccepted = 0;
+    int64 nBlockProcessStart = pfrom ? GetTimeMillis() : 0;
+    int nBestHeightBefore = nBestHeight;
+
     // Check for duplicate
     uint256 hash = pblock->GetHash();
     if (mapBlockIndex.count(hash))
@@ -2794,12 +2815,21 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     if (pblock->IsProofOfStake())
     {
         uint256 hashProofOfStake = 0;
-        if (!CheckProofOfStake(pblock->vtx[1], pblock->nBits, hashProofOfStake))
+        const int64 stakeCheckStarted = GetTimeMillis();
+        const bool validStake = CheckProofOfStake(pblock->vtx[1], pblock->nBits, hashProofOfStake);
+        const int64 stakeCheckMs = GetTimeMillis() - stakeCheckStarted;
+        if (stakeCheckMs >= 50)
+            printf("sync-block-pos hash=%s ok=%d elapsed_ms=%"PRId64"\n",
+                   hash.ToString().substr(0,20).c_str(), (int)validStake, stakeCheckMs);
+        if (!validStake)
         {
             printf("WARNING: ProcessBlock(): check proof-of-stake failed for block %s\n", hash.ToString().c_str());
             // peershares: ask for missing blocks
-            if (pfrom)
+            if (pfrom && GetTime() - pfrom->nLastStakeRecoveryRequest >= 30)
+            {
+                pfrom->nLastStakeRecoveryRequest = GetTime();
                 pfrom->PushGetBlocks(pindexBest, pblock->GetHash());
+            }
             return false; // do not error here as we expect this during initial block download
         }
         if (!mapProofOfStake.count(hash)) // add to mapProofOfStake
@@ -2869,9 +2899,9 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     }
 
     // Store to disk
-    if (!pblock->AcceptBlock()) {
+    if (!pblock->AcceptBlock(nFile, nBlockPos)) {
         // Get prev block index
-        map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(pblock->hashPrevBlock);
+        BlockIndexMap::iterator mi = mapBlockIndex.find(pblock->hashPrevBlock);
         CBlockIndex* pindexPrev = (*mi).second;
         int nHeight = pindexPrev->nHeight+1;
 
@@ -2911,6 +2941,26 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
     }
 
     printf("ProcessBlock: ACCEPTED\n");
+
+    if (pfrom)
+    {
+        int64 nNow = GetTimeMillis();
+        if (nSyncProgressStart == 0)
+        {
+            nSyncProgressStart = nBlockProcessStart;
+            nSyncProgressStartHeight = nBestHeightBefore;
+        }
+        ++nSyncBlocksAccepted;
+        if (nNow - nSyncProgressStart >= 60 * 1000)
+        {
+            printf("Network block progress: accepted=%u best-height=%d height-delta=%d elapsed=%"PRI64d"ms\n",
+                   nSyncBlocksAccepted, nBestHeight, nBestHeight - nSyncProgressStartHeight,
+                   nNow - nSyncProgressStart);
+            nSyncProgressStart = nNow;
+            nSyncProgressStartHeight = nBestHeight;
+            nSyncBlocksAccepted = 0;
+        }
+    }
 
     // ppcoin: if responsible for sync-checkpoint send it
     if (pfrom && !CSyncCheckpoint::strMasterPrivKey.empty())
@@ -3034,7 +3084,7 @@ bool CBlock::CheckBlockSignature() const
 
 bool CheckDiskSpace(uint64 nAdditionalBytes)
 {
-    uint64 nFreeBytesAvailable = filesystem::space(GetDataDir()).available;
+    uint64 nFreeBytesAvailable = boost::filesystem::space(GetDataDir()).available;
 
     // Check for nMinDiskSpace bytes (currently 50MB)
     if (nFreeBytesAvailable < nMinDiskSpace + nAdditionalBytes)
@@ -3051,7 +3101,7 @@ bool CheckDiskSpace(uint64 nAdditionalBytes)
 }
 
 
-static filesystem::path BlockFilePath(unsigned int nFile)
+static boost::filesystem::path BlockFilePath(unsigned int nFile)
 {
     string strBlockFn = strprintf("blk%04u.dat", nFile);
     return GetDataDir() / strBlockFn;
@@ -3082,7 +3132,7 @@ static unsigned int nCurrentBlockFile = 1;
 FILE* AppendBlockFile(unsigned int& nFileRet)
 {
     nFileRet = 0;
-    loop
+    for (;;)
     {
         FILE* file = OpenBlockFile(nCurrentBlockFile, 0, "ab");
         if (!file)
@@ -3224,7 +3274,7 @@ void PrintBlockTree()
 {
     // pre-compute tree structure
     map<CBlockIndex*, vector<CBlockIndex*> > mapNext;
-    for (map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.begin(); mi != mapBlockIndex.end(); ++mi)
+    for (BlockIndexMap::iterator mi = mapBlockIndex.begin(); mi != mapBlockIndex.end(); ++mi)
     {
         CBlockIndex* pindex = (*mi).second;
         mapNext[pindex->pprev].push_back(pindex);
@@ -3294,24 +3344,37 @@ void PrintBlockTree()
     }
 }
 
-bool LoadExternalBlockFile(FILE* fileIn)
+bool LoadExternalBlockFile(FILE* fileIn, bool fRequireComplete, unsigned int nFile)
 {
     int64 nStart = GetTimeMillis();
 
+    // Continue appending after the last numbered file when reindex completes.
+    if (nFile > nCurrentBlockFile)
+        nCurrentBlockFile = nFile;
+
     int nLoaded = 0;
+    bool fFileComplete = true;
     {
         LOCK(cs_main);
         try {
             CAutoFile blkdat(fileIn, SER_DISK, CLIENT_VERSION);
             unsigned int nPos = 0;
+            unsigned int nExpectedPos = 0;
             while (nPos != (unsigned int)-1 && blkdat.good() && !fRequestShutdown)
             {
                 unsigned char pchData[65536];
                 do {
-                    fseek(blkdat, nPos, SEEK_SET);
+                    if (fseek(blkdat, nPos, SEEK_SET) != 0)
+                    {
+                        fFileComplete = false;
+                        nPos = (unsigned int)-1;
+                        break;
+                    }
                     int nRead = fread(pchData, 1, sizeof(pchData), blkdat);
                     if (nRead <= 8)
                     {
+                        if (fRequireComplete && (nRead != 0 || ferror(blkdat)))
+                            fFileComplete = false;
                         nPos = (unsigned int)-1;
                         break;
                     }
@@ -3320,38 +3383,65 @@ bool LoadExternalBlockFile(FILE* fileIn)
                     {
                         if (memcmp(nFind, pchMessageStart, sizeof(pchMessageStart))==0)
                         {
-                            nPos += ((unsigned char*)nFind - pchData) + sizeof(pchMessageStart);
+                            unsigned int nMagicPos = nPos + ((unsigned char*)nFind - pchData);
+                            if (fRequireComplete && nMagicPos != nExpectedPos)
+                                fFileComplete = false;
+                            nPos = nMagicPos + sizeof(pchMessageStart);
                             break;
                         }
+                        if (fRequireComplete)
+                            fFileComplete = false;
                         nPos += ((unsigned char*)nFind - pchData) + 1;
                     }
                     else
+                    {
+                        if (fRequireComplete)
+                            fFileComplete = false;
                         nPos += sizeof(pchData) - sizeof(pchMessageStart) + 1;
+                    }
                 } while(!fRequestShutdown);
                 if (nPos == (unsigned int)-1)
                     break;
-                fseek(blkdat, nPos, SEEK_SET);
+                if (fseek(blkdat, nPos, SEEK_SET) != 0)
+                {
+                    fFileComplete = false;
+                    break;
+                }
                 unsigned int nSize;
                 blkdat >> nSize;
                 if (nSize > 0 && nSize <= MAX_BLOCK_SIZE)
                 {
+                    unsigned int nBlockPos = nPos + sizeof(nSize);
                     CBlock block;
                     blkdat >> block;
-                    if (ProcessBlock(NULL,&block))
-                    {
+                    uint256 hashBlock = block.GetHash();
+                    bool fAlreadyKnown = mapBlockIndex.count(hashBlock) != 0 || mapOrphanBlocks.count(hashBlock) != 0;
+                    if (ProcessBlock(NULL, &block, nFile, nFile ? nBlockPos : 0))
                         nLoaded++;
-                        nPos += 4 + nSize;
-                    }
+                    else if (fRequireComplete && !fAlreadyKnown)
+                        fFileComplete = false;
+                    // Advance even if the block is already indexed or invalid;
+                    // otherwise reindexing a file containing duplicates loops forever.
+                    nPos += 4 + nSize;
+                    nExpectedPos = nPos;
                 }
+                else if (fRequireComplete)
+                    fFileComplete = false;
             }
         }
         catch (std::exception &e) {
             printf("%s() : Deserialize or I/O error caught during load\n",
                    __PRETTY_FUNCTION__);
+            fFileComplete = false;
         }
     }
-    printf("Loaded %i blocks from external file in %"PRI64d"ms\n", nLoaded, GetTimeMillis() - nStart);
-    return nLoaded > 0;
+    int64 nElapsed = GetTimeMillis() - nStart;
+    if (nElapsed > 0)
+        printf("Loaded %i blocks from external file in %"PRI64d"ms (%.2f blocks/sec)\n",
+               nLoaded, nElapsed, 1000.0 * nLoaded / nElapsed);
+    else
+        printf("Loaded %i blocks from external file in %"PRI64d"ms\n", nLoaded, nElapsed);
+    return nLoaded > 0 && (!fRequireComplete || (fFileComplete && !fRequestShutdown));
 }
 
 
@@ -3506,12 +3596,16 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             // Since February 20, 2012, the protocol is initiated at version 209,
             // and earlier versions are no longer supported
             printf("partner %s using obsolete version %i; disconnecting\n", pfrom->addr.ToString().c_str(), pfrom->nVersion);
-            pfrom->fDisconnect = true;
+            pfrom->RequestDisconnect("obsolete-version");
             return false;
         }
 
         if (pfrom->nVersion == 10300)
             pfrom->nVersion = 300;
+        {
+            LOCK(pfrom->cs_vSend);
+            pfrom->nVersionForSend = pfrom->nVersion;
+        }
         if (!vRecv.empty())
             vRecv >> addrFrom >> nNonce;
         if (!vRecv.empty())
@@ -3529,7 +3623,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (nNonce == nLocalHostNonce && nNonce > 1)
         {
             printf("connected to self at %s, disconnecting\n", pfrom->addr.ToString().c_str());
-            pfrom->fDisconnect = true;
+            pfrom->RequestDisconnect("self-connection");
             return true;
         }
 
@@ -3623,6 +3717,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
     else if (strCommand == "verack")
     {
         pfrom->vRecv.SetVersion(min(pfrom->nVersion, PROTOCOL_VERSION));
+        printf("net-handshake peer=%s direction=%s stage=verack version=%d connected_seconds=%"PRId64"\n",
+               pfrom->addrName.c_str(), pfrom->fInbound ? "in" : "out", pfrom->nVersion,
+               GetTime() - pfrom->nTimeConnected);
     }
 
 
@@ -3689,7 +3786,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (vAddr.size() < 1000)
             pfrom->fGetAddr = false;
         if (pfrom->fOneShot)
-            pfrom->fDisconnect = true;
+            pfrom->RequestDisconnect("one-shot-addresses-received");
     }
 
 
@@ -3766,7 +3863,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
             if (inv.type == MSG_BLOCK)
             {
                 // Send block from disk
-                map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(inv.hash);
+                BlockIndexMap::iterator mi = mapBlockIndex.find(inv.hash);
                 if (mi != mapBlockIndex.end())
                 {
                     CBlock block;
@@ -3878,7 +3975,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         if (locator.IsNull())
         {
             // If locator is null, return the hashStop block
-            map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashStop);
+            BlockIndexMap::iterator mi = mapBlockIndex.find(hashStop);
             if (mi == mapBlockIndex.end())
                 return true;
             pindex = (*mi).second;
@@ -3978,13 +4075,21 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         CBlock block;
         vRecv >> block;
 
-        printf("received block %s\n", block.GetHash().ToString().substr(0,20).c_str());
+        const uint256 blockHash = block.GetHash();
+        printf("received block %s\n", blockHash.ToString().substr(0,20).c_str());
         // block.print();
 
-        CInv inv(MSG_BLOCK, block.GetHash());
+        CInv inv(MSG_BLOCK, blockHash);
         pfrom->AddInventoryKnown(inv);
 
-        if (ProcessBlock(pfrom, &block))
+        const int64 processingStarted = GetTimeMillis();
+        const bool processed = ProcessBlock(pfrom, &block);
+        const int64 processingMs = GetTimeMillis() - processingStarted;
+        if (processingMs >= 100)
+            printf("sync-block-process hash=%s best_height=%d result=%s elapsed_ms=%"PRId64"\n",
+                   blockHash.ToString().substr(0,20).c_str(), nBestHeight,
+                   processed ? "processed" : "rejected", processingMs);
+        if (processed)
             mapAlreadyAskedFor.erase(inv);
         if (block.nDoS) pfrom->Misbehaving(block.nDoS);
     }
@@ -4147,7 +4252,7 @@ bool ProcessMessages(CNode* pfrom)
     //  (x) data
     //
 
-    loop
+    for (;;)
     {
         // Don't bother if send buffer is too full to respond anyway
         if (pfrom->vSend.size() >= SendBufferSize())
@@ -4158,6 +4263,8 @@ bool ProcessMessages(CNode* pfrom)
         int nHeaderSize = vRecv.GetSerializeSize(CMessageHeader());
         if (vRecv.end() - pstart < nHeaderSize)
         {
+            pfrom->LogHandshake(pstart == vRecv.end() ? "waiting-message-start" : "waiting-header",
+                                vRecv.size(), nHeaderSize);
             if ((int)vRecv.size() > nHeaderSize)
             {
                 printf("\n\nPROCESSMESSAGE MESSAGESTART NOT FOUND\n\n");
@@ -4175,6 +4282,7 @@ bool ProcessMessages(CNode* pfrom)
         vRecv >> hdr;
         if (!hdr.IsValid())
         {
+            pfrom->LogHandshake("invalid-header", nHeaderSize, nHeaderSize);
             printf("\n\nPROCESSMESSAGE: ERRORS IN HEADER %s\n\n\n", hdr.GetCommand().c_str());
             continue;
         }
@@ -4189,6 +4297,7 @@ bool ProcessMessages(CNode* pfrom)
         }
         if (nMessageSize > vRecv.size())
         {
+            pfrom->LogHandshake("waiting-payload", vRecv.size(), nMessageSize);
             // Rewind and wait for rest of message
             vRecv.insert(vRecv.begin(), vHeaderSave.begin(), vHeaderSave.end());
             break;
@@ -4200,6 +4309,7 @@ bool ProcessMessages(CNode* pfrom)
         memcpy(&nChecksum, &hash, sizeof(nChecksum));
         if (nChecksum != hdr.nChecksum)
         {
+            pfrom->LogHandshake("invalid-checksum", nMessageSize, nMessageSize);
             printf("ProcessMessages(%s, %u bytes) : CHECKSUM ERROR nChecksum=%08x hdr.nChecksum=%08x\n",
                strCommand.c_str(), nMessageSize, nChecksum, hdr.nChecksum);
             continue;
@@ -4210,11 +4320,15 @@ bool ProcessMessages(CNode* pfrom)
         vRecv.ignore(nMessageSize);
 
         // Process message
+        pfrom->LogHandshake(strCommand == "version" ? "version-frame" : "message-before-version",
+                            nMessageSize, nMessageSize);
         bool fRet = false;
         try
         {
             {
+                ChainLockTiming timing("receive", strCommand.c_str());
                 LOCK(cs_main);
+                timing.acquiredChain();
                 fRet = ProcessMessage(pfrom, strCommand, vMsg);
             }
             if (fShutdown)
@@ -4222,6 +4336,11 @@ bool ProcessMessages(CNode* pfrom)
         }
         catch (std::ios_base::failure& e)
         {
+            if (strCommand == "version")
+                printf("net-handshake peer=%s direction=%s stage=version-decode-failed bytes=%u\n",
+                       pfrom->addrName.c_str(), pfrom->fInbound ? "in" : "out", nMessageSize);
+            else
+                pfrom->LogHandshake("message-decode-failure", vMsg.size(), nMessageSize);
             if (strstr(e.what(), "end of data"))
             {
                 // Allow exceptions from under-length message on vRecv
@@ -4254,11 +4373,35 @@ bool ProcessMessages(CNode* pfrom)
 
 bool SendMessages(CNode* pto, bool fSendTrickle)
 {
+    ChainLockTiming timing("send");
     TRY_LOCK(cs_main, lockMain);
     if (lockMain) {
+        timing.acquiredChain();
         // Don't send anything until we get their version message
         if (pto->nVersion == 0)
             return true;
+
+        // Restart the inventory walk when a connected peer advertises a higher
+        // tip but the local chain has stopped advancing.
+        static const CBlockIndex *lastSyncTip = NULL;
+        static int64 lastSyncProgress = 0;
+        const int64 syncNow = GetTime();
+        if (pindexBest != lastSyncTip)
+        {
+            lastSyncTip = pindexBest;
+            lastSyncProgress = syncNow;
+        }
+        if (pindexBest && pto->fSuccessfullyConnected && !pto->fClient && !pto->fOneShot &&
+            pto->nStartingHeight > nBestHeight &&
+            (pto->nVersion < NOBLKS_VERSION_START || pto->nVersion >= NOBLKS_VERSION_END) &&
+            syncNow - lastSyncProgress >= 120 && syncNow - pto->nLastSyncRetry >= 120)
+        {
+            pto->nLastSyncRetry = syncNow;
+            // This is a timed retry, so bypass PushGetBlocks' duplicate suppression.
+            pto->PushMessage("getblocks", CBlockLocator(pindexBest), uint256(0));
+            printf("sync-retry height=%d peer_height=%d stalled_seconds=%"PRId64" peer=%s\n",
+                   nBestHeight, pto->nStartingHeight, syncNow - lastSyncProgress, pto->addrName.c_str());
+        }
 
         // Keep-alive ping. We send a nonce of zero because we don't use it anywhere
         // right now.
@@ -4564,10 +4707,15 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake)
         pblock->nBits = GetNextTargetRequired(pindexPrev, true);
         CTransaction txCoinStake;
         int64 nSearchTime = txCoinStake.nTime; // search to current time
-        if (nSearchTime > nLastCoinStakeSearchTime)
+        int64 nStakeSearchInterval = max((int64)1, GetArg("-stakesearchinterval", 1));
+        if (nSearchTime - nLastCoinStakeSearchTime >= nStakeSearchInterval)
         {
             // printf(">>> OK1\n");
-            if (pwallet->CreateCoinStake(*pwallet, pblock->nBits, nSearchTime-nLastCoinStakeSearchTime, txCoinStake))
+            int64 nSearchSpan = nSearchTime - nLastCoinStakeSearchTime;
+            // For slower search intervals, skip intermediate timestamps to
+            // reduce work instead of merely delaying the same amount of work.
+            int64 nSearchWork = nStakeSearchInterval > 1 ? 1 : nSearchSpan;
+            if (pwallet->CreateCoinStake(*pwallet, pblock->nBits, nSearchWork, txCoinStake))
             {
                 if (txCoinStake.nTime >= max(pindexPrev->GetMedianTimePast()+1, pindexPrev->GetBlockTime() - nMaxClockDrift))
                 {   // make sure coinstake would meet timestamp protocol
@@ -4587,7 +4735,11 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake)
     // Collect memory pool transactions into the block
     int64 nFees = 0;
     {
-        LOCK2(cs_main, mempool.cs);
+        ChainLockTiming timing("block-template", fProofOfStake ? "pos" : "pow");
+        LOCK(cs_main);
+        timing.acquiredChain();
+        CCriticalBlock poolLock(mempool.cs, "mempool.cs", __FILE__, __LINE__);
+        timing.acquiredSecondary();
         CBlockIndex* pindexPrev = pindexBest;
         CTxDB txdb("r");
 
@@ -4858,6 +5010,13 @@ void FormatHashBuffers(CBlock* pblock, char* pmidstate, char* pdata, char* phash
 }
 
 
+// Peer height also catches a paused initial sync after the legacy timer expires.
+static bool IsStakeSyncPending()
+{
+    LOCK(cs_main);
+    return IsInitialBlockDownload() || nBestHeight < GetNumBlocksOfPeers();
+}
+
 bool CheckWork(CBlock* pblock, CWallet& wallet, CReserveKey& reservekey)
 {
     uint256 hash = pblock->GetHash();
@@ -4874,7 +5033,11 @@ bool CheckWork(CBlock* pblock, CWallet& wallet, CReserveKey& reservekey)
 
     // Found a solution
     {
+        ChainLockTiming timing("submit-block", pblock->IsProofOfStake() ? "pos" : "pow");
         LOCK(cs_main);
+        timing.acquiredChain();
+        if (pblock->IsProofOfStake() && IsStakeSyncPending())
+            return false;
         if (pblock->hashPrevBlock != hashBestChain)
             return error("BitcoinMiner : generated block is stale");
 
@@ -4917,7 +5080,7 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
     {
         if (fShutdown)
             return;
-        while (vNodes.empty() || IsInitialBlockDownload())
+        while (vNodes.empty() || (fProofOfStake ? IsStakeSyncPending() : IsInitialBlockDownload()))
         {
             Sleep(1000);
             if (fShutdown)
@@ -4928,10 +5091,15 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
 
         while (pwallet->IsLocked())
         {
+            if (fShutdown)
+                return;
             strMintWarning = strMintMessage;
             Sleep(1000);
         }
         strMintWarning = "";
+
+        if (fProofOfStake && (vNodes.empty() || IsStakeSyncPending()))
+            continue;
 
         //
         // Create new block
@@ -4939,7 +5107,12 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
         unsigned int nTransactionsUpdatedLast = nTransactionsUpdated;
         CBlockIndex* pindexPrev = pindexBest;
 
+        const auto templateStarted = StakeWorkTiming::Clock::now();
         auto_ptr<CBlock> pblock(CreateNewBlock(pwallet, fProofOfStake));
+        const int64 templateMs = StakeWorkTiming::micros(templateStarted) / 1000;
+        if (fProofOfStake && (templateMs >= 100 || (pblock.get() && pblock->IsProofOfStake())))
+            printf("pos-cycle phase=template elapsed_ms=%"PRId64" found=%d\n",
+                   templateMs, (int)(pblock.get() && pblock->IsProofOfStake()));
         if (!pblock.get())
             return;
         IncrementExtraNonce(pblock.get(), pindexPrev, nExtraNonce);
@@ -4961,16 +5134,24 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
             // ppcoin: if proof-of-stake block found then process block
             if (pblock->IsProofOfStake())
             {
-                if (!pblock->SignBlock(*pwalletMain))
+                const auto signStarted = StakeWorkTiming::Clock::now();
+                const bool signedBlock = pblock->SignBlock(*pwalletMain);
+                const int64 signMs = StakeWorkTiming::micros(signStarted) / 1000;
+                if (!signedBlock)
                 {
+                    printf("pos-cycle phase=submit sign_ms=%"PRId64" submit_ms=0 signed=0 accepted=0\n", signMs);
                     strMintWarning = strMintMessage;
                     continue;
                 }
                 strMintWarning = "";
                 printf("CPUMiner : proof-of-stake block found %s\n", pblock->GetHash().ToString().c_str()); 
                 SetThreadPriority(THREAD_PRIORITY_NORMAL);
-                CheckWork(pblock.get(), *pwalletMain, reservekey);
+                const auto submitStarted = StakeWorkTiming::Clock::now();
+                const bool accepted = CheckWork(pblock.get(), *pwalletMain, reservekey);
+                const int64 submitMs = StakeWorkTiming::micros(submitStarted) / 1000;
                 SetThreadPriority(THREAD_PRIORITY_LOWEST);
+                printf("pos-cycle phase=submit sign_ms=%"PRId64" submit_ms=%"PRId64" signed=1 accepted=%d\n",
+                       signMs, submitMs, (int)accepted);
             }
             Sleep(500);
             continue;
@@ -5006,7 +5187,7 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
         block_header res_header;
         uint256 result;
 
-        loop
+        for (;;)
         {
             // unsigned int nNonceFound;
 

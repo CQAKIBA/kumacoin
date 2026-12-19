@@ -52,6 +52,12 @@ bool fUseUPnP = false;
 uint64 nLocalServices = (fClient ? 0 : NODE_NETWORK);
 static CCriticalSection cs_mapLocalHost;
 static map<CNetAddr, LocalServiceInfo> mapLocalHost;
+static set<CNetAddr> manualLocalAddresses;
+static CCriticalSection cs_networkReload;
+static bool networkConfigReloaded = false;
+static bool reloadDnsSeed = false;
+static vector<string> reloadSeedNodes;
+static CCriticalSection cs_dnsSeed;
 static bool vfReachable[NET_MAX] = {};
 static bool vfLimited[NET_MAX] = {};
 static CNode* pnodeLocalHost = NULL;
@@ -79,7 +85,8 @@ static CSemaphore *semOutbound = NULL;
 void AddOneShot(string strDest)
 {
     LOCK(cs_vOneShots);
-    vOneShots.push_back(strDest);
+    if (std::find(vOneShots.begin(), vOneShots.end(), strDest) == vOneShots.end())
+        vOneShots.push_back(strDest);
 }
 
 unsigned short GetListenPort()
@@ -140,7 +147,7 @@ CAddress GetLocalAddress(const CNetAddr *paddrPeer)
 bool RecvLine(SOCKET hSocket, string& strLine)
 {
     strLine = "";
-    loop
+    for (;;)
     {
         char c;
         int nBytes = recv(hSocket, &c, 1, 0);
@@ -233,6 +240,8 @@ bool AddLocal(const CService& addr, int nScore)
         LOCK(cs_mapLocalHost);
         bool fAlready = mapLocalHost.count(addr) > 0;
         LocalServiceInfo &info = mapLocalHost[addr];
+        if (nScore == LOCAL_MANUAL)
+            manualLocalAddresses.insert(addr);
         if (!fAlready || nScore >= info.nScore) {
             info.nScore = nScore + (fAlready ? 1 : 0);
             info.nPort = addr.GetPort();
@@ -313,7 +322,7 @@ bool GetMyExternalIP2(const CService& addrConnect, const char* pszGet, const cha
     {
         if (strLine.empty()) // HTTP response is separated from headers by blank line
         {
-            loop
+            for (;;)
             {
                 if (!RecvLine(hSocket, strLine))
                 {
@@ -491,9 +500,13 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest, int64 nTimeout)
 
     // Connect
     SOCKET hSocket;
+    // Record failed attempts as well, so an unreachable peer gets a cooldown.
+    if (!pszDest)
+        addrman.Attempt(addrConnect);
     if (pszDest ? ConnectSocketByName(addrConnect, hSocket, pszDest, GetDefaultPort()) : ConnectSocket(addrConnect, hSocket))
     {
-        addrman.Attempt(addrConnect);
+        if (pszDest)
+            addrman.Attempt(addrConnect);
 
         /// debug print
         printf("connected %s\n", pszDest ? pszDest : addrConnect.ToString().c_str());
@@ -529,12 +542,38 @@ CNode* ConnectNode(CAddress addrConnect, const char *pszDest, int64 nTimeout)
     }
 }
 
-void CNode::CloseSocketDisconnect()
+void CNode::RequestDisconnect(const char* reason, int socketError)
 {
+    if (!fDisconnect)
+    {
+        const int64 now = GetTime();
+        printf("net-disconnect peer=%s direction=%s reason=%s socket_error=%d version=%d misbehavior=%d connected_seconds=%"PRId64" recv_idle_seconds=%"PRId64" send_idle_seconds=%"PRId64"\n",
+               addrName.c_str(), fInbound ? "in" : "out", reason, socketError, nVersion, nMisbehavior,
+               now - nTimeConnected, nLastRecv ? now - nLastRecv : -1, nLastSend ? now - nLastSend : -1);
+    }
     fDisconnect = true;
+}
+
+void CNode::LogHandshake(const char* stage, size_t available, size_t expected)
+{
+    if (nVersion != 0 || lastHandshakeStage == stage)
+        return;
+    lastHandshakeStage = stage;
+    printf("net-handshake peer=%s direction=%s stage=%s available=%"PRIszu" expected=%"PRIszu"\n",
+           addrName.c_str(), fInbound ? "in" : "out", stage, available, expected);
+}
+
+void CNode::CloseSocketDisconnect(const char* reason, int socketError)
+{
+    if (reason)
+        RequestDisconnect(reason, socketError);
+    else if (!fDisconnect)
+        RequestDisconnect("unused-peer");
     if (hSocket != INVALID_SOCKET)
     {
-        printf("disconnecting node %s\n", addrName.c_str());
+        printf("disconnecting node %s direction=%s connected_seconds=%"PRId64" recv_idle_seconds=%"PRId64"\n",
+               addrName.c_str(), fInbound ? "in" : "out", GetTime() - nTimeConnected,
+               nLastRecv ? GetTime() - nLastRecv : -1);
         closesocket(hSocket);
         hSocket = INVALID_SOCKET;
         vRecv.clear();
@@ -604,7 +643,7 @@ bool CNode::Misbehaving(int howmuch)
             if (setBanned[addr] < banTime)
                 setBanned[addr] = banTime;
         }
-        CloseSocketDisconnect();
+        CloseSocketDisconnect("banscore");
         return true;
     } else
         printf("Misbehaving: %s (%d -> %d)\n", addr.ToString().c_str(), nMisbehavior-howmuch, nMisbehavior);
@@ -665,7 +704,7 @@ void ThreadSocketHandler2(void* parg)
     list<CNode*> vNodesDisconnected;
     unsigned int nPrevNodeCount = 0;
 
-    loop
+    for (;;)
     {
         //
         // Disconnect nodes
@@ -835,12 +874,16 @@ void ThreadSocketHandler2(void* parg)
                 {
                     LOCK(cs_setservAddNodeAddresses);
                     if (!setservAddNodeAddresses.count(addr))
+                    {
+                        printf("net-reject peer=%s direction=in reason=inbound-limit inbound=%d limit=%"PRId64"\n",
+                               addr.ToString().c_str(), nInbound, GetArg("-maxconnections", 125) - MAX_OUTBOUND_CONNECTIONS);
                         closesocket(hSocket);
+                    }
                 }
             }
             else if (CNode::IsBanned(addr))
             {
-                printf("connection from %s dropped (banned)\n", addr.ToString().c_str());
+                printf("net-reject peer=%s direction=in reason=banned\n", addr.ToString().c_str());
                 closesocket(hSocket);
             }
             else
@@ -887,7 +930,7 @@ void ThreadSocketHandler2(void* parg)
                     if (nPos > ReceiveBufferSize()) {
                         if (!pnode->fDisconnect)
                             printf("socket recv flood control disconnect (%"PRIszu" bytes)\n", vRecv.size());
-                        pnode->CloseSocketDisconnect();
+                        pnode->CloseSocketDisconnect("receive-buffer-limit");
                     }
                     else {
                         // typical socket buffer is 8K-64K
@@ -902,9 +945,7 @@ void ThreadSocketHandler2(void* parg)
                         else if (nBytes == 0)
                         {
                             // socket closed gracefully
-                            if (!pnode->fDisconnect)
-                                printf("socket closed\n");
-                            pnode->CloseSocketDisconnect();
+                            pnode->CloseSocketDisconnect("remote-eof");
                         }
                         else if (nBytes < 0)
                         {
@@ -912,9 +953,7 @@ void ThreadSocketHandler2(void* parg)
                             int nErr = WSAGetLastError();
                             if (nErr != WSAEWOULDBLOCK && nErr != WSAEMSGSIZE && nErr != WSAEINTR && nErr != WSAEINPROGRESS)
                             {
-                                if (!pnode->fDisconnect)
-                                    printf("socket recv error %d\n", nErr);
-                                pnode->CloseSocketDisconnect();
+                                pnode->CloseSocketDisconnect("receive-error", nErr);
                             }
                         }
                     }
@@ -946,8 +985,7 @@ void ThreadSocketHandler2(void* parg)
                             int nErr = WSAGetLastError();
                             if (nErr != WSAEWOULDBLOCK && nErr != WSAEMSGSIZE && nErr != WSAEINTR && nErr != WSAEINPROGRESS)
                             {
-                                printf("socket send error %d\n", nErr);
-                                pnode->CloseSocketDisconnect();
+                                pnode->CloseSocketDisconnect("send-error", nErr);
                             }
                         }
                     }
@@ -959,22 +997,21 @@ void ThreadSocketHandler2(void* parg)
             //
             if (pnode->vSend.empty())
                 pnode->nLastSendEmpty = GetTime();
+            if (pnode->fDisconnect)
+                continue;
             if (GetTime() - pnode->nTimeConnected > 60)
             {
                 if (pnode->nLastRecv == 0 || pnode->nLastSend == 0)
                 {
-                    printf("socket no message in first 60 seconds, %d %d\n", pnode->nLastRecv != 0, pnode->nLastSend != 0);
-                    pnode->fDisconnect = true;
+                    pnode->RequestDisconnect("first-message-timeout");
                 }
                 else if (GetTime() - pnode->nLastSend > 90*60 && GetTime() - pnode->nLastSendEmpty > 90*60)
                 {
-                    printf("socket not sending\n");
-                    pnode->fDisconnect = true;
+                    pnode->RequestDisconnect("send-inactivity");
                 }
                 else if (GetTime() - pnode->nLastRecv > 90*60)
                 {
-                    printf("socket inactivity timeout\n");
-                    pnode->fDisconnect = true;
+                    pnode->RequestDisconnect("receive-inactivity");
                 }
             }
         }
@@ -1082,7 +1119,7 @@ void ThreadMapPort2(void* parg)
         else
             printf("UPnP Port Mapping successful.\n");
         int i = 1;
-        loop {
+        for (;;) {
             if (fShutdown || !fUseUPnP)
             {
                 r = UPNP_DeletePortMapping(urls.controlURL, data.first.servicetype, port.c_str(), "TCP", 0);
@@ -1117,7 +1154,7 @@ void ThreadMapPort2(void* parg)
         freeUPNPDevlist(devlist); devlist = 0;
         if (r != 0)
             FreeUPNPUrls(&urls);
-        loop {
+        for (;;) {
             if (fShutdown || !fUseUPnP)
                 return;
             Sleep(2000);
@@ -1166,6 +1203,9 @@ static const char *strDNSSeed[][2] = {
 
 void ThreadDNSAddressSeed(void* parg)
 {
+    TRY_LOCK(cs_dnsSeed, seedLock);
+    if (!seedLock)
+        return;
     // Make this thread recognisable as the DNS seeding thread
     RenameThread("bitcoin-dnsseed");
 
@@ -1217,6 +1257,112 @@ void ThreadDNSAddressSeed2(void* parg)
     }
 
     printf("%d addresses found from DNS seeds\n", found);
+}
+
+void ReloadNetworkConfig()
+{
+    LOCK(cs_networkReload);
+    map<string, string> settings;
+    map<string, vector<string> > multi;
+    ReadCurrentConfig(settings, multi);
+
+    const auto socksArg = settings.find("-socks");
+    const string socks = socksArg == settings.end() ? "5" : socksArg->second;
+    if (socks != "4" && socks != "5")
+        throw runtime_error("socks must be 4 or 5");
+    const int version = socks == "4" ? 4 : 5;
+
+    const auto proxyArg = settings.find("-proxy");
+    const bool useProxy = proxyArg != settings.end() && proxyArg->second != "0";
+    CService proxy;
+    if (useProxy)
+    {
+        proxy = CService(proxyArg->second, 9050, false);
+        if (!proxy.IsValid())
+            throw runtime_error("proxy must be a valid numeric IP address");
+    }
+
+    const auto torArg = settings.find("-tor");
+    const bool useTor = torArg == settings.end() ? useProxy : torArg->second != "0";
+    CService onion;
+    if (useTor)
+    {
+        onion = torArg == settings.end() ? proxy : CService(torArg->second, 9050, false);
+        if (!onion.IsValid())
+            throw runtime_error("tor must be a valid numeric IP address");
+    }
+    const auto connectArg = mapMultiArgs.find("-connect");
+    const bool connectOnly = connectArg != mapMultiArgs.end() && !connectArg->second.empty();
+    const auto dnsSeedArg = settings.find("-dnsseed");
+    const bool dnsSeed = dnsSeedArg == settings.end() ? !connectOnly :
+                         dnsSeedArg->second.empty() || atoi(dnsSeedArg->second.c_str()) != 0;
+
+    vector<CService> externalAddresses;
+    for (const string& destination : multi["-externalip"])
+    {
+        CService local(destination, GetListenPort(), fNameLookup);
+        if (!local.IsValid() || !local.IsRoutable() || IsLimited(local))
+            throw runtime_error("Cannot use configured externalip");
+        externalAddresses.push_back(local);
+    }
+
+    const proxyType noProxy;
+    const proxyType socksProxy(proxy, version);
+    const proxyType socks5Proxy = useProxy && version == 5 ? socksProxy : noProxy;
+    ReplaceProxies(useProxy && !IsLimited(NET_IPV4) ? socksProxy : noProxy,
+                   !IsLimited(NET_IPV6) ? socks5Proxy : noProxy,
+                   useTor ? proxyType(onion, 5) : noProxy, socks5Proxy);
+    SetReachable(NET_TOR, useTor);
+    {
+        LOCK(cs_mapLocalHost);
+        for (const CNetAddr& address : manualLocalAddresses)
+            mapLocalHost.erase(address);
+        manualLocalAddresses.clear();
+        for (const CService& address : externalAddresses)
+        {
+            mapLocalHost[address] = LocalServiceInfo{LOCAL_MANUAL, address.GetPort()};
+            manualLocalAddresses.insert(address);
+            SetReachable(address.GetNetwork());
+        }
+    }
+    AdvertizeLocal();
+    reloadSeedNodes.swap(multi["-seednode"]);
+    reloadDnsSeed = dnsSeed;
+    networkConfigReloaded = true;
+    printf("net-reload applied proxy=%d socks=%d tor=%d external_addresses=%"PRIszu" dns_seed=%d seed_nodes=%"PRIszu"\n",
+           useProxy, version, useTor, externalAddresses.size(), dnsSeed, reloadSeedNodes.size());
+}
+
+int RestartPeerDiscovery()
+{
+    LOCK(cs_networkReload);
+    const auto initialSeeds = mapMultiArgs.find("-seednode");
+    if (networkConfigReloaded || initialSeeds != mapMultiArgs.end())
+    {
+        const vector<string>& seeds = networkConfigReloaded ? reloadSeedNodes : initialSeeds->second;
+        for (const string& seed : seeds)
+            AddOneShot(seed);
+    }
+    if (networkConfigReloaded ? reloadDnsSeed : GetBoolArg("-dnsseed", true))
+    {
+        if (!NewThread(ThreadDNSAddressSeed, NULL))
+            throw runtime_error("Cannot start DNS seed lookup");
+    }
+
+    int disconnected = 0;
+    {
+        LOCK(cs_vNodes);
+        for (CNode* node : vNodes)
+        {
+            if (!node->fInbound && !node->fDisconnect)
+            {
+                node->RequestDisconnect("manual-reconnect");
+                ++disconnected;
+            }
+        }
+    }
+    printf("net-reconnect outbound_marked=%d\n", disconnected);
+    return disconnected;
 }
 
 
@@ -1302,6 +1448,9 @@ void ThreadOpenConnections(void* parg)
 void static ProcessOneShot()
 {
     string strDest;
+    CSemaphoreGrant grant(*semOutbound, true);
+    if (!grant)
+        return;
     {
         LOCK(cs_vOneShots);
         if (vOneShots.empty())
@@ -1310,11 +1459,8 @@ void static ProcessOneShot()
         vOneShots.pop_front();
     }
     CAddress addr;
-    CSemaphoreGrant grant(*semOutbound, true);
-    if (grant) {
-        if (!OpenNetworkConnection(addr, &grant, strDest.c_str(), true))
-            AddOneShot(strDest);
-    }
+    if (!OpenNetworkConnection(addr, &grant, strDest.c_str(), true))
+        AddOneShot(strDest);
 }
 
 // ppcoin: stake minter thread
@@ -1341,6 +1487,9 @@ void static ThreadStakeMinter(void* parg)
 void ThreadOpenConnections2(void* parg)
 {
     printf("ThreadOpenConnections started\n");
+    const int64 startedAt = GetAdjustedTime();
+    const int64 staleAddressAge = 72 * 60 * 60;
+    const int64 expiredAddressAge = 365 * 24 * 60 * 60;
 
     // Connect to specific addresses
     if (mapArgs.count("-connect") && mapMultiArgs["-connect"].size() > 0)
@@ -1365,7 +1514,7 @@ void ThreadOpenConnections2(void* parg)
 
     // Initiate network connections
     int64 nStart = GetTime();
-    loop
+    for (;;)
     {
         ProcessOneShot();
 
@@ -1423,28 +1572,26 @@ void ThreadOpenConnections2(void* parg)
 
         int64 nANow = GetAdjustedTime();
 
-        int nTries = 0;
-        loop
+        for (int nTries = 1; nTries <= 100; ++nTries)
         {
             // use an nUnkBias between 10 (no outgoing connections) and 90 (8 outgoing connections)
             CAddress addr = addrman.Select(10 + min(nOutbound,8)*10);
 
-            // if we selected an invalid address, restart
-            if (!addr.IsValid() || setConnected.count(addr.GetGroup()) || IsLocal(addr))
+            // An empty address manager has nothing else to offer this pass.
+            if (!addr.IsValid())
                 break;
-
-            // If we didn't find an appropriate destination after trying 100 addresses fetched from addrman,
-            // stop this loop, and let the outer loop run again (which sleeps, adds seed nodes, recalculates
-            // already-connected network ranges, ...) before trying new addrman addresses.
-            nTries++;
-            if (nTries > 100)
-                break;
-
-            if (IsLimited(addr))
+            if (setConnected.count(addr.GetGroup()) || IsLocal(addr) || IsLimited(addr))
                 continue;
 
-            // only consider very recently tried nodes after 30 failed attempts
-            if (nANow - addr.nLastTry < 600 && nTries < 30)
+            if (nANow - addr.nTime >= expiredAddressAge)
+                continue;
+
+            if (addr.nLastTry && nANow - addr.nLastTry < 600)
+                continue;
+
+            // Try old addresses once per run unless we hear about them again.
+            if (nANow - addr.nTime > staleAddressAge &&
+                addr.nLastTry >= startedAt && addr.nLastTry >= addr.nTime)
                 continue;
 
             // do not allow non-default ports, unless after 50 invalid addresses selected already
@@ -1517,7 +1664,7 @@ void ThreadOpenAddedConnections2(void* parg)
             }
         }
     }
-    loop
+    for (;;)
     {
         vector<vector<CService> > vservConnectAddresses = vservAddressesToAdd;
         // Attempt to connect to each IP for each addnode entry until at least one is successful per addnode entry
@@ -1560,13 +1707,28 @@ bool OpenNetworkConnection(const CAddress& addrConnect, CSemaphoreGrant *grantOu
     //
     if (fShutdown)
         return false;
-    if (!strDest)
-        if (IsLocal(addrConnect) ||
-            FindNode((CNetAddr)addrConnect) || CNode::IsBanned(addrConnect) ||
-            FindNode(addrConnect.ToStringIPPort().c_str()))
-            return false;
-    if (strDest && FindNode(strDest))
+    const char* skipReason = NULL;
+    if (strDest)
+    {
+        if (FindNode(strDest))
+            skipReason = "already-connected";
+    }
+    else if (IsLocal(addrConnect))
+        skipReason = "local-address";
+    else if (FindNode((CNetAddr)addrConnect))
+        skipReason = "already-connected";
+    else if (CNode::IsBanned(addrConnect))
+        skipReason = "banned";
+    else if (FindNode(addrConnect.ToStringIPPort().c_str()))
+        skipReason = "already-connected";
+
+    if (skipReason)
+    {
+        if (fDebug)
+            printf("net-skip target=%s direction=out reason=%s\n",
+                   strDest ? strDest : addrConnect.ToString().c_str(), skipReason);
         return false;
+    }
 
     vnThreadsRunning[THREAD_OPENCONNECTIONS]--;
     CNode* pnode = ConnectNode(addrConnect, strDest);
@@ -1716,13 +1878,13 @@ bool BindListenPort(const CService &addrBind, string& strError)
 
 #ifdef SO_NOSIGPIPE
     // Different way of disabling SIGPIPE on BSD
-    setsockopt(hListenSocket, SOL_SOCKET, SO_NOSIGPIPE, (void*)&nOne, sizeof(int));
+    setsockopt(hListenSocket, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&nOne, sizeof(int));
 #endif
 
 #ifndef WIN32
     // Allow binding if the port is still in TIME_WAIT state after
     // the program was closed and restarted.  Not an issue on windows.
-    setsockopt(hListenSocket, SOL_SOCKET, SO_REUSEADDR, (void*)&nOne, sizeof(int));
+    setsockopt(hListenSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&nOne, sizeof(int));
 #endif
 
 
@@ -1743,7 +1905,7 @@ bool BindListenPort(const CService &addrBind, string& strError)
     // and enable it by default or not. Try to enable it, if possible.
     if (addrBind.IsIPv6()) {
 #ifdef IPV6_V6ONLY
-        setsockopt(hListenSocket, IPPROTO_IPV6, IPV6_V6ONLY, (void*)&nOne, sizeof(int));
+        setsockopt(hListenSocket, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&nOne, sizeof(int));
 #endif
 #ifdef WIN32
         int nProtLevel = 10 /* PROTECTION_LEVEL_UNRESTRICTED */;

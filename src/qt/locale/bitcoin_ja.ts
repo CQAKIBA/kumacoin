@@ -978,6 +978,10 @@ Address: %4
 <context>
     <name>OverviewPage</name>
     <message>
+        <source>IPv6 warning: Router-advertised address detected. No IPv6 default route is available.</source>
+        <translation>IPv6警告：ルーター広告で取得したアドレスがあります。IPv6デフォルト経路が見つかりません。</translation>
+    </message>
+    <message>
         <location filename="../forms/overviewpage.ui" line="+14"/>
         <source>Form</source>
         <translation>フォーム</translation>

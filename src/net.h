@@ -31,6 +31,8 @@ inline unsigned int ReceiveBufferSize() { return 1000*GetArg("-maxreceivebuffer"
 inline unsigned int SendBufferSize() { return 1000*GetArg("-maxsendbuffer", 1*1000); }
 
 void AddOneShot(std::string strDest);
+void ReloadNetworkConfig();
+int RestartPeerDiscovery();
 bool RecvLine(SOCKET hSocket, std::string& strLine);
 bool GetMyExternalIP(CNetAddr& ipRet);
 void AddressCurrentlyConnected(const CService& addr);
@@ -243,8 +245,10 @@ public:
     unsigned int nMessageStart;
     CAddress addr;
     std::string addrName;
+    std::string lastHandshakeStage;
     CService addrLocal;
     int nVersion;
+    int nVersionForSend; // protected by cs_vSend
     std::string strSubVer;
     bool fOneShot;
     bool fClient;
@@ -269,6 +273,8 @@ public:
     uint256 hashContinue;
     CBlockIndex* pindexLastGetBlocksBegin;
     uint256 hashLastGetBlocksEnd;
+    int64 nLastSyncRetry;
+    int64 nLastStakeRecoveryRequest;
     int nStartingHeight;
 
     // flood relay
@@ -299,6 +305,7 @@ public:
         addr = addrIn;
         addrName = addrNameIn == "" ? addr.ToStringIPPort() : addrNameIn;
         nVersion = 0;
+        nVersionForSend = 0;
         strSubVer = "";
         fOneShot = false;
         fClient = false; // set by version message
@@ -311,6 +318,8 @@ public:
         hashContinue = 0;
         pindexLastGetBlocksBegin = 0;
         hashLastGetBlocksEnd = 0;
+        nLastSyncRetry = 0;
+        nLastStakeRecoveryRequest = 0;
         nStartingHeight = -1;
         fGetAddr = false;
         nMisbehavior = 0;
@@ -697,7 +706,9 @@ public:
     bool IsSubscribed(unsigned int nChannel);
     void Subscribe(unsigned int nChannel, unsigned int nHops=0);
     void CancelSubscribe(unsigned int nChannel);
-    void CloseSocketDisconnect();
+    void RequestDisconnect(const char* reason, int socketError = 0);
+    void LogHandshake(const char* stage, size_t available, size_t expected);
+    void CloseSocketDisconnect(const char* reason = NULL, int socketError = 0);
     void Cleanup();
 
 

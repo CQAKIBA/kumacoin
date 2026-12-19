@@ -6,6 +6,9 @@
 
 #include "kernel.h"
 #include "db.h"
+#include "stakemodifierindex.h"
+#include <chrono>
+#include <set>
 
 using namespace std;
 
@@ -219,11 +222,21 @@ bool ComputeNextStakeModifier(const CBlockIndex* pindexPrev, uint64& nStakeModif
 
 // The stake modifier used to hash for a stake kernel is chosen as the stake
 // modifier about a selection interval later than the coin generating the kernel
-static bool GetKernelStakeModifier(uint256 hashBlockFrom, uint64& nStakeModifier, int& nStakeModifierHeight, int64& nStakeModifierTime, bool fPrintProofOfStake)
+enum class StakeModifierFailure
+{
+    SourceNotIndexed,
+    ChainEnd
+};
+
+static bool GetKernelStakeModifier(uint256 hashBlockFrom, uint64& nStakeModifier, int& nStakeModifierHeight, int64& nStakeModifierTime, bool fPrintProofOfStake, StakeModifierFailure* failure)
 {
     nStakeModifier = 0;
     if (!mapBlockIndex.count(hashBlockFrom))
+    {
+        if (failure)
+            *failure = StakeModifierFailure::SourceNotIndexed;
         return error("GetKernelStakeModifier() : block not indexed");
+    }
     const CBlockIndex* pindexFrom = mapBlockIndex[hashBlockFrom];
     nStakeModifierHeight = pindexFrom->nHeight;
     nStakeModifierTime = pindexFrom->GetBlockTime();
@@ -235,6 +248,8 @@ static bool GetKernelStakeModifier(uint256 hashBlockFrom, uint64& nStakeModifier
     {
         if (!pindex->pnext)
         {   // reached best block; may happen if node is behind on block chain
+            if (failure)
+                *failure = StakeModifierFailure::ChainEnd;
             if (fPrintProofOfStake || (pindex->GetBlockTime() + nStakeMinAge - nStakeModifierSelectionInterval > GetAdjustedTime()))
                 return error("GetKernelStakeModifier() : reached best block %s at height %d from block %s",
                     pindex->GetBlockHash().ToString().c_str(), pindex->nHeight, hashBlockFrom.ToString().c_str());
@@ -254,6 +269,132 @@ static bool GetKernelStakeModifier(uint256 hashBlockFrom, uint64& nStakeModifier
     }
     nStakeModifier = pindex->nStakeModifier;
     return true;
+}
+
+bool GetKernelStakeModifier(uint256 source, uint64& value, int& height, int64& time, bool printProof)
+{
+    return GetKernelStakeModifier(source, value, height, time, printProof, nullptr);
+}
+
+const CBlockIndex *StakeModifierIndex::next(const CBlockIndex *from)
+{
+    const auto cached = spans.upper_bound(from->nHeight);
+    if (cached != spans.end() && cached->second.firstHeight <= from->nHeight)
+    {
+        ++jumps;
+        return cached->second.nextModifier;
+    }
+
+    const CBlockIndex *cursor = from;
+    while (cursor->pnext)
+    {
+        cursor = cursor->pnext;
+        ++walked;
+        if (cursor->GeneratedStakeModifier())
+        {
+            const auto inserted = spans.emplace(cursor->nHeight, Span{from->nHeight, cursor});
+            if (!inserted.second && from->nHeight < inserted.first->second.firstHeight)
+                inserted.first->second.firstHeight = from->nHeight;
+            return cursor;
+        }
+        if (cached != spans.end() && cursor->nHeight == cached->second.firstHeight)
+        {
+            cached->second.firstHeight = from->nHeight;
+            ++jumps;
+            return cached->second.nextModifier;
+        }
+    }
+    return nullptr;
+}
+
+bool StakeModifierIndex::lookup(const uint256 &source, uint64 &value, int &height, int64 &time)
+{
+    if (tip != pindexBest)
+    {
+        spans.clear();
+        tip = pindexBest;
+        selectionInterval = GetStakeModifierSelectionInterval();
+    }
+    const auto found = mapBlockIndex.find(source);
+    const bool onMainChain = found != mapBlockIndex.end() && found->second->IsInMainChain();
+    // cs_main protects both the active tip and these results between staking attempts.
+    static const CBlockIndex *failedLookupTip = nullptr;
+    static std::set<uint256> mainChainEndSources;
+    if (failedLookupTip != pindexBest)
+    {
+        mainChainEndSources.clear();
+        failedLookupTip = pindexBest;
+    }
+    if (onMainChain && mainChainEndSources.count(source))
+    {
+        ++mainChainEnd;
+        ++mainChainEndCacheHits;
+        return false;
+    }
+
+    const auto lookupOriginal = [&](uint64 &modifier, int &modifierHeight, int64 &modifierTime) {
+        StakeModifierFailure failure;
+        if (GetKernelStakeModifier(source, modifier, modifierHeight, modifierTime, false, &failure))
+            return true;
+        if (failure == StakeModifierFailure::SourceNotIndexed)
+            ++missingSource;
+        else if (onMainChain)
+        {
+            ++mainChainEnd;
+            mainChainEndSources.insert(source);
+        }
+        else
+            ++sideChainEnd;
+        return false;
+    };
+    if (disabled || !onMainChain)
+        return lookupOriginal(value, height, time);
+
+    const CBlockIndex *cursor = found->second;
+    const int64 targetTime = cursor->GetBlockTime() + selectionInterval;
+    while (cursor && cursor->GetBlockTime() < targetTime)
+        cursor = next(cursor);
+    if (!cursor)
+        return lookupOriginal(value, height, time);
+
+    value = cursor->nStakeModifier;
+    height = cursor->nHeight;
+    time = cursor->GetBlockTime();
+    // Compare a sample with the original walk, and fall back on any mismatch.
+    if (++lookups % 256 == 1)
+    {
+        ++verified;
+        uint64 expectedValue;
+        int expectedHeight;
+        int64 expectedTime;
+        const auto started = std::chrono::steady_clock::now();
+        const bool ok = lookupOriginal(expectedValue, expectedHeight, expectedTime);
+        verificationMicros += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        if (!ok || value != expectedValue || height != expectedHeight || time != expectedTime)
+        {
+            ++mismatches;
+            disabled = true;
+            printf("pos-modifier-index mismatch; using original lookup\n");
+            if (!ok)
+                return false;
+            value = expectedValue;
+            height = expectedHeight;
+            time = expectedTime;
+        }
+    }
+    return true;
+}
+
+StakeModifierIndex::~StakeModifierIndex()
+{
+    if (walked || jumps || verified)
+        printf("pos-modifier-index walked_blocks=%"PRIu64" jumps=%"PRIu64" verified=%"PRIu64" mismatches=%"PRIu64" verification_ms=%"PRId64"\n",
+               walked, jumps, verified, mismatches, verificationMicros / 1000);
+    if (missingSource || mainChainEnd || sideChainEnd)
+        printf("pos-modifier-miss source_not_indexed=%"PRIu64" main_chain_end=%"PRIu64
+               " side_chain_end=%"PRIu64" main_chain_end_cache_hits=%"PRIu64"\n",
+               missingSource, mainChainEnd, sideChainEnd, mainChainEndCacheHits);
 }
 
 // ppcoin kernel protocol
@@ -281,6 +422,17 @@ static bool GetKernelStakeModifier(uint256 hashBlockFrom, uint64& nStakeModifier
 //
 bool CheckStakeKernelHash(unsigned int nBits, const CBlock& blockFrom, unsigned int nTxPrevOffset, const CTransaction& txPrev, const COutPoint& prevout, unsigned int nTimeTx, uint256& hashProofOfStake, bool fPrintProofOfStake)
 {
+    uint64 nStakeModifier = 0;
+    int nStakeModifierHeight = 0;
+    int64 nStakeModifierTime = 0;
+    if (!GetKernelStakeModifier(blockFrom.GetHash(), nStakeModifier, nStakeModifierHeight, nStakeModifierTime, fPrintProofOfStake))
+        return false;
+    return CheckStakeKernelHash(nBits, blockFrom, nTxPrevOffset, txPrev, prevout, nTimeTx,
+        nStakeModifier, nStakeModifierHeight, nStakeModifierTime, hashProofOfStake, fPrintProofOfStake);
+}
+
+bool CheckStakeKernelHash(unsigned int nBits, const CBlock& blockFrom, unsigned int nTxPrevOffset, const CTransaction& txPrev, const COutPoint& prevout, unsigned int nTimeTx, uint64 nStakeModifier, int nStakeModifierHeight, int64 nStakeModifierTime, uint256& hashProofOfStake, bool fPrintProofOfStake)
+{
     if (nTimeTx < txPrev.nTime)  // Transaction timestamp violation
         return error("CheckStakeKernelHash() : nTime violation");
 
@@ -301,26 +453,15 @@ bool CheckStakeKernelHash(unsigned int nBits, const CBlock& blockFrom, unsigned 
 	// printf(">>> CheckStakeKernelHash: nTimeWeight = %"PRI64d"\n", nTimeWeight);
     // Calculate hash
     CDataStream ss(SER_GETHASH, 0);
-    uint64 nStakeModifier = 0;
-    int nStakeModifierHeight = 0;
-    int64 nStakeModifierTime = 0;
-
-    if (!GetKernelStakeModifier(blockFrom.GetHash(), nStakeModifier, nStakeModifierHeight, nStakeModifierTime, fPrintProofOfStake))
-	{
-		// printf(">>> CheckStakeKernelHash: GetKernelStakeModifier return false\n");
-        return false;
-	}
-	// printf(">>> CheckStakeKernelHash: passed GetKernelStakeModifier\n");
     ss << nStakeModifier;
 
     ss << nTimeBlockFrom << nTxPrevOffset << txPrev.nTime << prevout.n << nTimeTx;
     hashProofOfStake = Hash(ss.begin(), ss.end());
     if (fPrintProofOfStake)
     {
-        printf("CheckStakeKernelHash() : using modifier 0x%016"PRI64x" at height=%d timestamp=%s for block from height=%d timestamp=%s\n",
+        printf("CheckStakeKernelHash() : using modifier 0x%016"PRI64x" at height=%d timestamp=%s for block timestamp=%s\n",
             nStakeModifier, nStakeModifierHeight,
             DateTimeStrFormat(nStakeModifierTime).c_str(),
-            mapBlockIndex[blockFrom.GetHash()]->nHeight,
             DateTimeStrFormat(blockFrom.GetBlockTime()).c_str());
         printf("CheckStakeKernelHash() : check protocol=%s modifier=0x%016"PRI64x" nTimeBlockFrom=%u nTxPrevOffset=%u nTimeTxPrev=%u nPrevout=%u nTimeTx=%u hashProof=%s\n",
             "0.3",
@@ -341,10 +482,9 @@ bool CheckStakeKernelHash(unsigned int nBits, const CBlock& blockFrom, unsigned 
 
     if (fDebug && !fPrintProofOfStake)
     {
-        printf("CheckStakeKernelHash() : using modifier 0x%016"PRI64x" at height=%d timestamp=%s for block from height=%d timestamp=%s\n",
+        printf("CheckStakeKernelHash() : using modifier 0x%016"PRI64x" at height=%d timestamp=%s for block timestamp=%s\n",
             nStakeModifier, nStakeModifierHeight, 
             DateTimeStrFormat(nStakeModifierTime).c_str(),
-            mapBlockIndex[blockFrom.GetHash()]->nHeight,
             DateTimeStrFormat(blockFrom.GetBlockTime()).c_str());
         printf("CheckStakeKernelHash() : pass protocol=%s modifier=0x%016"PRI64x" nTimeBlockFrom=%u nTxPrevOffset=%u nTimeTxPrev=%u nPrevout=%u nTimeTx=%u hashProof=%s\n",
             "0.3",

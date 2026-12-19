@@ -123,7 +123,7 @@ bool LookupHost(const char *pszName, std::vector<CNetAddr>& vIP, unsigned int nM
         return false;
     char psz[256];
     char *pszHost = psz;
-    strlcpy(psz, pszName, sizeof(psz));
+    kuma_strlcpy(psz, pszName, sizeof(psz));
     if (psz[0] == '[' && psz[strlen(psz)-1] == ']')
     {
         pszHost = psz+1;
@@ -173,7 +173,9 @@ bool LookupNumeric(const char *pszName, CService& addr, int portDefault)
 
 bool static Socks4(const CService &addrDest, SOCKET& hSocket)
 {
-    printf("SOCKS4 connecting %s\n", addrDest.ToString().c_str());
+    const string endpoint = addrDest.ToString();
+    const int64 started = GetTimeMillis();
+    printf("SOCKS4 connecting %s\n", endpoint.c_str());
     if (!addrDest.IsIPv4())
     {
         closesocket(hSocket);
@@ -195,55 +197,67 @@ bool static Socks4(const CService &addrDest, SOCKET& hSocket)
     int ret = send(hSocket, pszSocks4, nSize, MSG_NOSIGNAL);
     if (ret != nSize)
     {
+        const int code = ret < 0 ? WSAGetLastError() : 0;
+        printf("net-proxy protocol=socks4 target=%s stage=connect-send result=failed bytes=%d socket_error=%d\n",
+               endpoint.c_str(), ret, code);
         closesocket(hSocket);
-        return error("Error sending to proxy");
+        return false;
     }
     char pchRet[8];
-    if (recv(hSocket, pchRet, 8, 0) != 8)
+    printf("net-proxy protocol=socks4 target=%s stage=connect-reply result=waiting\n", endpoint.c_str());
+    ret = recv(hSocket, pchRet, sizeof(pchRet), 0);
+    if (ret != static_cast<int>(sizeof(pchRet)))
     {
+        const int code = ret < 0 ? WSAGetLastError() : 0;
+        printf("net-proxy protocol=socks4 target=%s stage=connect-reply result=failed bytes=%d socket_error=%d elapsed_ms=%"PRId64"\n",
+               endpoint.c_str(), ret, code, GetTimeMillis() - started);
         closesocket(hSocket);
-        return error("Error reading proxy response");
+        return false;
     }
     if (pchRet[1] != 0x5a)
     {
+        printf("net-proxy protocol=socks4 target=%s stage=connect-reply result=rejected code=%u elapsed_ms=%"PRId64"\n",
+               endpoint.c_str(), static_cast<unsigned int>(static_cast<unsigned char>(pchRet[1])), GetTimeMillis() - started);
         closesocket(hSocket);
-        if (pchRet[1] != 0x5b)
-            printf("ERROR: Proxy returned error %d\n", pchRet[1]);
         return false;
     }
-    printf("SOCKS4 connected %s\n", addrDest.ToString().c_str());
+    printf("SOCKS4 connected %s elapsed_ms=%"PRId64"\n", endpoint.c_str(), GetTimeMillis() - started);
     return true;
+}
+
+static bool Socks5Failure(SOCKET hSocket, const string& dest, int port,
+                          const char* stage, const char* reason, int code, int64 started)
+{
+    printf("net-proxy protocol=socks5 target=%s port=%d stage=%s result=failed reason=%s code=%d elapsed_ms=%"PRId64"\n",
+           dest.c_str(), port, stage, reason, code, GetTimeMillis() - started);
+    closesocket(hSocket);
+    return false;
 }
 
 bool static Socks5(string strDest, int port, SOCKET& hSocket)
 {
+    const int64 started = GetTimeMillis();
     printf("SOCKS5 connecting %s\n", strDest.c_str());
     if (strDest.size() > 255)
-    {
-        closesocket(hSocket);
-        return error("Hostname too long");
-    }
+        return Socks5Failure(hSocket, strDest, port, "request", "hostname-too-long", 0, started);
     char pszSocks5Init[] = "\5\1\0";
     char *pszSocks5 = pszSocks5Init;
     ssize_t nSize = sizeof(pszSocks5Init) - 1;
 
     ssize_t ret = send(hSocket, pszSocks5, nSize, MSG_NOSIGNAL);
     if (ret != nSize)
-    {
-        closesocket(hSocket);
-        return error("Error sending to proxy");
-    }
+        return Socks5Failure(hSocket, strDest, port, "greeting-send",
+                             ret < 0 ? "socket-error" : "short-write", ret < 0 ? WSAGetLastError() : ret, started);
     char pchRet1[2];
-    if (recv(hSocket, pchRet1, 2, 0) != 2)
-    {
-        closesocket(hSocket);
-        return error("Error reading proxy response");
-    }
+    printf("net-proxy protocol=socks5 target=%s port=%d stage=greeting-reply result=waiting\n", strDest.c_str(), port);
+    ret = recv(hSocket, pchRet1, 2, 0);
+    if (ret != 2)
+        return Socks5Failure(hSocket, strDest, port, "greeting-reply",
+                             ret < 0 ? "socket-error" : ret == 0 ? "eof" : "short-read", ret < 0 ? WSAGetLastError() : ret, started);
     if (pchRet1[0] != 0x05 || pchRet1[1] != 0x00)
-    {
-        closesocket(hSocket);
-        return error("Proxy failed to initialize");
-    }
+        return Socks5Failure(hSocket, strDest, port, "greeting-reply",
+                             pchRet1[0] != 0x05 ? "bad-version" : "unsupported-auth-method",
+                             static_cast<unsigned char>(pchRet1[0] != 0x05 ? pchRet1[0] : pchRet1[1]), started);
     string strSocks5("\5\1");
     strSocks5 += '\000'; strSocks5 += '\003';
     strSocks5 += static_cast<char>(std::min((int)strDest.size(), 255));
@@ -252,75 +266,68 @@ bool static Socks5(string strDest, int port, SOCKET& hSocket)
     strSocks5 += static_cast<char>((port >> 0) & 0xFF);
     ret = send(hSocket, strSocks5.c_str(), strSocks5.size(), MSG_NOSIGNAL);
     if (ret != (ssize_t)strSocks5.size())
-    {
-        closesocket(hSocket);
-        return error("Error sending to proxy");
-    }
+        return Socks5Failure(hSocket, strDest, port, "connect-send",
+                             ret < 0 ? "socket-error" : "short-write", ret < 0 ? WSAGetLastError() : ret, started);
     char pchRet2[4];
-    if (recv(hSocket, pchRet2, 4, 0) != 4)
-    {
-        closesocket(hSocket);
-        return error("Error reading proxy response");
-    }
+    printf("net-proxy protocol=socks5 target=%s port=%d stage=connect-reply result=waiting\n", strDest.c_str(), port);
+    ret = recv(hSocket, pchRet2, 4, 0);
+    if (ret != 4)
+        return Socks5Failure(hSocket, strDest, port, "connect-reply",
+                             ret < 0 ? "socket-error" : ret == 0 ? "eof" : "short-read", ret < 0 ? WSAGetLastError() : ret, started);
     if (pchRet2[0] != 0x05)
-    {
-        closesocket(hSocket);
-        return error("Proxy failed to accept request");
-    }
+        return Socks5Failure(hSocket, strDest, port, "connect-reply", "bad-version",
+                             static_cast<unsigned char>(pchRet2[0]), started);
     if (pchRet2[1] != 0x00)
     {
-        closesocket(hSocket);
-        switch (pchRet2[1])
-        {
-            case 0x01: return error("Proxy error: general failure");
-            case 0x02: return error("Proxy error: connection not allowed");
-            case 0x03: return error("Proxy error: network unreachable");
-            case 0x04: return error("Proxy error: host unreachable");
-            case 0x05: return error("Proxy error: connection refused");
-            case 0x06: return error("Proxy error: TTL expired");
-            case 0x07: return error("Proxy error: protocol error");
-            case 0x08: return error("Proxy error: address type not supported");
-            default:   return error("Proxy error: unknown");
-        }
+        static const char* const reasons[] = {
+            "success", "general-failure", "not-allowed", "network-unreachable", "host-unreachable",
+            "connection-refused", "ttl-expired", "command-not-supported", "address-type-not-supported"
+        };
+        const unsigned int code = static_cast<unsigned char>(pchRet2[1]);
+        return Socks5Failure(hSocket, strDest, port, "connect-reply",
+                             code < sizeof(reasons) / sizeof(reasons[0]) ? reasons[code] : "unknown-reply", code, started);
     }
     if (pchRet2[2] != 0x00)
-    {
-        closesocket(hSocket);
-        return error("Error: malformed proxy response");
-    }
+        return Socks5Failure(hSocket, strDest, port, "connect-reply", "invalid-reserved-byte",
+                             static_cast<unsigned char>(pchRet2[2]), started);
     char pchRet3[256];
+    int replySize = 0;
     switch (pchRet2[3])
     {
-        case 0x01: ret = recv(hSocket, pchRet3, 4, 0) != 4; break;
-        case 0x04: ret = recv(hSocket, pchRet3, 16, 0) != 16; break;
+        case 0x01: replySize = 4; break;
+        case 0x04: replySize = 16; break;
         case 0x03:
         {
-            ret = recv(hSocket, pchRet3, 1, 0) != 1;
-            if (ret)
-                return error("Error reading from proxy");
-            int nRecv = pchRet3[0];
-            ret = recv(hSocket, pchRet3, nRecv, 0) != nRecv;
+            ret = recv(hSocket, pchRet3, 1, 0);
+            if (ret != 1)
+                return Socks5Failure(hSocket, strDest, port, "bound-address-length",
+                                     ret < 0 ? "socket-error" : "eof", ret < 0 ? WSAGetLastError() : ret, started);
+            replySize = static_cast<unsigned char>(pchRet3[0]);
             break;
         }
-        default: closesocket(hSocket); return error("Error: malformed proxy response");
+        default:
+            return Socks5Failure(hSocket, strDest, port, "bound-address", "bad-address-type",
+                                 static_cast<unsigned char>(pchRet2[3]), started);
     }
-    if (ret)
-    {
-        closesocket(hSocket);
-        return error("Error reading from proxy");
-    }
-    if (recv(hSocket, pchRet3, 2, 0) != 2)
-    {
-        closesocket(hSocket);
-        return error("Error reading from proxy");
-    }
+    ret = recv(hSocket, pchRet3, replySize, 0);
+    if (ret != replySize)
+        return Socks5Failure(hSocket, strDest, port, "bound-address",
+                             ret < 0 ? "socket-error" : ret == 0 ? "eof" : "short-read", ret < 0 ? WSAGetLastError() : ret, started);
+    ret = recv(hSocket, pchRet3, 2, 0);
+    if (ret != 2)
+        return Socks5Failure(hSocket, strDest, port, "bound-port",
+                             ret < 0 ? "socket-error" : ret == 0 ? "eof" : "short-read", ret < 0 ? WSAGetLastError() : ret, started);
     printf("SOCKS5 connected %s\n", strDest.c_str());
+    printf("net-proxy protocol=socks5 target=%s port=%d stage=connect-reply result=connected elapsed_ms=%"PRId64"\n",
+           strDest.c_str(), port, GetTimeMillis() - started);
     return true;
 }
 
 bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRet, int nTimeout)
 {
     hSocketRet = INVALID_SOCKET;
+    const string endpoint = addrConnect.ToString();
+    const int64 started = GetTimeMillis();
 
 #ifdef USE_IPV6
     struct sockaddr_storage sockaddr;
@@ -335,7 +342,11 @@ bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRe
 
     SOCKET hSocket = socket(((struct sockaddr*)&sockaddr)->sa_family, SOCK_STREAM, IPPROTO_TCP);
     if (hSocket == INVALID_SOCKET)
+    {
+        const int code = WSAGetLastError();
+        printf("net-tcp endpoint=%s result=failed stage=socket code=%d\n", endpoint.c_str(), code);
         return false;
+    }
 #ifdef SO_NOSIGPIPE
     int set = 1;
     setsockopt(hSocket, SOL_SOCKET, SO_NOSIGPIPE, (void*)&set, sizeof(int));
@@ -349,6 +360,8 @@ bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRe
     if (fcntl(hSocket, F_SETFL, fFlags | O_NONBLOCK) == -1)
 #endif
     {
+        const int code = WSAGetLastError();
+        printf("net-tcp endpoint=%s result=failed stage=set-nonblocking code=%d\n", endpoint.c_str(), code);
         closesocket(hSocket);
         return false;
     }
@@ -368,13 +381,14 @@ bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRe
             int nRet = select(hSocket + 1, NULL, &fdset, NULL, &timeout);
             if (nRet == 0)
             {
-                printf("connection timeout\n");
+                printf("connection timeout endpoint=%s stage=tcp-connect elapsed_ms=%"PRId64" timeout_ms=%d\n",
+                       endpoint.c_str(), GetTimeMillis() - started, nTimeout);
                 closesocket(hSocket);
                 return false;
             }
             if (nRet == SOCKET_ERROR)
             {
-                printf("select() for connection failed: %i\n",WSAGetLastError());
+                printf("net-tcp endpoint=%s result=failed stage=select code=%d\n", endpoint.c_str(), WSAGetLastError());
                 closesocket(hSocket);
                 return false;
             }
@@ -385,13 +399,14 @@ bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRe
             if (getsockopt(hSocket, SOL_SOCKET, SO_ERROR, &nRet, &nRetSize) == SOCKET_ERROR)
 #endif
             {
-                printf("getsockopt() for connection failed: %i\n",WSAGetLastError());
+                printf("net-tcp endpoint=%s result=failed stage=getsockopt code=%d\n", endpoint.c_str(), WSAGetLastError());
                 closesocket(hSocket);
                 return false;
             }
             if (nRet != 0)
             {
-                printf("connect() failed after select(): %s\n",strerror(nRet));
+                printf("net-tcp endpoint=%s result=failed stage=tcp-connect code=%d elapsed_ms=%"PRId64"\n",
+                       endpoint.c_str(), nRet, GetTimeMillis() - started);
                 closesocket(hSocket);
                 return false;
             }
@@ -402,7 +417,7 @@ bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRe
         else
 #endif
         {
-            printf("connect() failed: %i\n",WSAGetLastError());
+            printf("net-tcp endpoint=%s result=failed stage=tcp-connect code=%d\n", endpoint.c_str(), WSAGetLastError());
             closesocket(hSocket);
             return false;
         }
@@ -419,11 +434,14 @@ bool static ConnectSocketDirectly(const CService &addrConnect, SOCKET& hSocketRe
     if (fcntl(hSocket, F_SETFL, fFlags & !O_NONBLOCK) == SOCKET_ERROR)
 #endif
     {
+        const int code = WSAGetLastError();
+        printf("net-tcp endpoint=%s result=failed stage=restore-blocking code=%d\n", endpoint.c_str(), code);
         closesocket(hSocket);
         return false;
     }
 
     hSocketRet = hSocket;
+    printf("net-tcp endpoint=%s result=connected elapsed_ms=%"PRId64"\n", endpoint.c_str(), GetTimeMillis() - started);
     return true;
 }
 
@@ -470,6 +488,16 @@ bool HaveNameProxy() {
     return nameproxyInfo.second != 0;
 }
 
+void ReplaceProxies(const proxyType& ipv4, const proxyType& ipv6,
+                    const proxyType& onion, const proxyType& names)
+{
+    LOCK(cs_proxyInfos);
+    proxyInfo[NET_IPV4] = ipv4;
+    proxyInfo[NET_IPV6] = ipv6;
+    proxyInfo[NET_TOR] = onion;
+    nameproxyInfo = names;
+}
+
 bool IsProxy(const CNetAddr &addr) {
     LOCK(cs_proxyInfos);
     for (int i = 0; i < NET_MAX; i++) {
@@ -490,6 +518,8 @@ bool ConnectSocket(const CService &addrDest, SOCKET& hSocketRet, int nTimeout)
     SOCKET hSocket = INVALID_SOCKET;
 
     // first connect to proxy server
+    printf("net-proxy target=%s proxy=%s protocol=socks%d stage=tcp-connect\n",
+           addrDest.ToString().c_str(), proxy.first.ToString().c_str(), proxy.second);
     if (!ConnectSocketDirectly(proxy.first, hSocket, nTimeout))
         return false;
 
@@ -529,7 +559,13 @@ bool ConnectSocketByName(CService &addr, SOCKET& hSocketRet, const char *pszDest
     }
     addr = CService("0.0.0.0:0");
     if (!nameproxy.second)
+    {
+        printf("net-tcp target=%s port=%d result=failed stage=resolve lookup_enabled=%d\n",
+               strDest.c_str(), port, fNameLookup);
         return false;
+    }
+    printf("net-proxy target=%s port=%d proxy=%s protocol=socks%d stage=tcp-connect\n",
+           strDest.c_str(), port, nameproxy.first.ToString().c_str(), nameproxy.second);
     if (!ConnectSocketDirectly(nameproxy.first, hSocket, nTimeout))
         return false;
 

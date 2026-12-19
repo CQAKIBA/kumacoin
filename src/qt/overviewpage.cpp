@@ -9,9 +9,13 @@
 #include "guiutil.h"
 #include "guiconstants.h"
 #include "askpassphrasedialog.h"
+#include "net.h"
 
 #include <QAbstractItemDelegate>
 #include <QPainter>
+#include <QFontDatabase>
+#include <QLocale>
+#include <QTimer>
 
 #define DECORATION_SIZE 64
 #define NUM_ITEMS 6
@@ -46,7 +50,7 @@ public:
         bool confirmed = index.data(TransactionTableModel::ConfirmedRole).toBool();
         QVariant value = index.data(Qt::ForegroundRole);
         QColor foreground = option.palette.color(QPalette::Text);
-        if(qVariantCanConvert<QColor>(value))
+        if(value.canConvert<QColor>())
         {
             foreground = qvariant_cast<QColor>(value);
         }
@@ -93,6 +97,7 @@ public:
 OverviewPage::OverviewPage(QWidget *parent) :
     QWidget(parent),
     ui(new Ui::OverviewPage),
+    model(nullptr),
     currentBalance(-1),
     currentStake(0),
     currentUnconfirmedBalance(-1),
@@ -101,6 +106,24 @@ OverviewPage::OverviewPage(QWidget *parent) :
     filter(0)
 {
     ui->setupUi(this);
+    ui->ipv6RouteWarning->hide();
+#ifdef Q_OS_WIN
+    QTimer *ipv6RouteTimer = new QTimer(this);
+    connect(ipv6RouteTimer, &QTimer::timeout, this, &OverviewPage::updateIPv6RouteWarning);
+    updateIPv6RouteWarning();
+    ipv6RouteTimer->start(15000);
+#endif
+#if QT_VERSION >= QT_VERSION_CHECK(5, 2, 0)
+    ui->networkChainSummary->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+#else
+    QFont summaryFont = ui->networkChainSummary->font();
+    summaryFont.setStyleHint(QFont::TypeWriter);
+    ui->networkChainSummary->setFont(summaryFont);
+#endif
+    QTimer *summaryTimer = new QTimer(this);
+    connect(summaryTimer, SIGNAL(timeout()), this, SLOT(updateNetworkChainSummary()));
+    updateNetworkChainSummary();
+    summaryTimer->start(2000);
 
     // Recent transactions
     ui->listTransactions->setItemDelegate(txdelegate);
@@ -116,6 +139,87 @@ OverviewPage::OverviewPage(QWidget *parent) :
 
     // start with displaying the "out of sync" warnings
     showOutOfSyncWarning(true);
+}
+
+#ifdef Q_OS_WIN
+void OverviewPage::updateIPv6RouteWarning()
+{
+    unsigned long interfaceIndex = 0;
+    const WinIPv6RouteState state = GetWinIPv6RouteState(interfaceIndex);
+    if (state == ipv6RouteState && interfaceIndex == ipv6WarningInterface)
+        return;
+
+    const bool missing = state == WinIPv6RouteState::DefaultRouteMissing;
+    if (missing)
+    {
+        OutputDebugStringF("IPv6 route check: no default route with an active RA-derived address (interface=%lu)\n",
+                           interfaceIndex);
+    }
+    else if (ipv6RouteState == WinIPv6RouteState::DefaultRouteMissing)
+    {
+        if (state == WinIPv6RouteState::DefaultRoutePresent)
+            OutputDebugStringF("IPv6 route check: default route is now present\n");
+        else if (state == WinIPv6RouteState::NoAdvertisementAddress)
+            OutputDebugStringF("IPv6 route check: active RA-derived address is no longer present\n");
+        else
+            OutputDebugStringF("IPv6 route check: Windows IPv6 state is unavailable\n");
+    }
+
+    ipv6RouteState = state;
+    ipv6WarningInterface = interfaceIndex;
+    ui->ipv6RouteWarning->setVisible(missing);
+}
+#endif
+
+void OverviewPage::updateNetworkChainSummary()
+{
+    int ipv4In = 0, ipv4Out = 0, ipv6In = 0, ipv6Out = 0;
+    int otherIn = 0, otherOut = 0;
+    {
+        TRY_LOCK(cs_vNodes, nodesLock);
+        if(!nodesLock)
+            return;
+        for(const CNode *node : vNodes)
+        {
+            if(node->addr.IsValid() && node->addr.IsIPv4())
+                ++(node->fInbound ? ipv4In : ipv4Out);
+            else if(node->addr.IsValid() && node->addr.IsIPv6())
+                ++(node->fInbound ? ipv6In : ipv6Out);
+            else
+                ++(node->fInbound ? otherIn : otherOut);
+        }
+    }
+
+    const QLocale numbers(QLocale::English, QLocale::UnitedStates);
+    networkSummary = tr("Network IN / OUT\nIPv4: %1 / %2    IPv6: %3 / %4    Other: %5 / %6")
+        .arg(numbers.toString(ipv4In)).arg(numbers.toString(ipv4Out))
+        .arg(numbers.toString(ipv6In)).arg(numbers.toString(ipv6Out))
+        .arg(numbers.toString(otherIn)).arg(numbers.toString(otherOut));
+    refreshNetworkChainLabel();
+}
+
+void OverviewPage::setChainSummary(int current, int estimate, const QDateTime &lastBlock)
+{
+    const QLocale numbers(QLocale::English, QLocale::UnitedStates);
+    const QString estimateText = estimate > 0 ? numbers.toString(estimate) : tr("N/A");
+    const QString currentText = current >= 0 ? numbers.toString(current) : QString("-");
+    const int width = qMax(estimateText.size(), currentText.size());
+    QString tipTime;
+    if(lastBlock.isValid())
+        tipTime = QString(" (%1 JST)").arg(lastBlock.toUTC().addSecs(9 * 3600).toString("yyyy/MM/dd HH:mm:ss"));
+    chainSummary = tr("Block chain\nEstimate: %1\nCurrent : %2%3")
+        .arg(estimateText, width).arg(currentText, width).arg(tipTime);
+    refreshNetworkChainLabel();
+}
+
+void OverviewPage::refreshNetworkChainLabel()
+{
+    const QString utxoCount = model && model->hasBalanceResult()
+        ? QLocale(QLocale::English, QLocale::UnitedStates).toString(model->getUtxoCount())
+        : QString("-");
+    const QString summary = networkSummary + "\n" + chainSummary + "\n" + tr("UTXO    : %1").arg(utxoCount);
+    if(ui->networkChainSummary->text() != summary)
+        ui->networkChainSummary->setText(summary);
 }
 
 void OverviewPage::handleTransactionClicked(const QModelIndex &index)
@@ -136,7 +240,7 @@ void OverviewPage::setBalance(qint64 balance, qint64 stake, qint64 unconfirmedBa
     currentStake = stake;
     currentUnconfirmedBalance = unconfirmedBalance;
     currentImmatureBalance = immatureBalance;
-    ui->labelBalance->setText(BitcoinUnits::formatWithUnit(unit, balance));
+    setBalanceCalculationState(balanceCalculationState);
     ui->labelStake->setText(BitcoinUnits::formatWithUnit(unit, stake));
     ui->labelUnconfirmed->setText(BitcoinUnits::formatWithUnit(unit, unconfirmedBalance));
     ui->labelImmature->setText(BitcoinUnits::formatWithUnit(unit, immatureBalance));
@@ -146,6 +250,18 @@ void OverviewPage::setBalance(qint64 balance, qint64 stake, qint64 unconfirmedBa
     bool showImmature = immatureBalance != 0;
     ui->labelImmature->setVisible(showImmature);
     ui->labelImmatureText->setVisible(showImmature);
+    refreshNetworkChainLabel();
+}
+
+void OverviewPage::setBalanceCalculationState(const QString &state)
+{
+    balanceCalculationState = state;
+    QString text = model->hasBalanceResult()
+        ? BitcoinUnits::formatWithUnit(model->getOptionsModel()->getDisplayUnit(), currentBalance)
+        : QString("-.--");
+    if(!state.isEmpty())
+        text += QString(" [%1]").arg(state);
+    ui->labelBalance->setText(text);
 }
 
 void OverviewPage::setNumTransactions(int count)
@@ -178,16 +294,30 @@ void OverviewPage::setModel(WalletModel *model)
     {
         // Set up transaction list
         filter = new TransactionFilterProxy();
-        filter->setSourceModel(model->getTransactionTableModel());
+        TransactionTableModel *transactionModel = model->getTransactionTableModel();
+        filter->setDynamicSortFilter(!transactionModel->isRefreshing());
+        filter->setSourceModel(transactionModel);
         filter->setLimit(NUM_ITEMS);
-        filter->setDynamicSortFilter(true);
         filter->setSortRole(Qt::EditRole);
-        filter->sort(TransactionTableModel::Status, Qt::DescendingOrder);
+        if(!transactionModel->isRefreshing())
+            filter->sort(TransactionTableModel::Status, Qt::DescendingOrder);
+
+        connect(transactionModel, SIGNAL(confirmationsChanged()),
+                this, SLOT(transactionModelConfirmationsChanged()));
+        connect(transactionModel, SIGNAL(refreshCompleted()),
+                this, SLOT(transactionModelRefreshCompleted()));
+        connect(transactionModel, &TransactionTableModel::historyReloadStarted, this, [this]() {
+            filter->setDynamicSortFilter(false);
+            filter->sort(-1);
+        });
 
         ui->listTransactions->setModel(filter);
         ui->listTransactions->setModelColumn(TransactionTableModel::ToAddress);
 
         // Keep up to date with wallet
+        balanceCalculationState = tr("計算待ち");
+        connect(model, SIGNAL(balanceCalculationStateChanged(QString)),
+                this, SLOT(setBalanceCalculationState(QString)));
         setBalance(model->getBalance(), model->getStake(), model->getUnconfirmedBalance(), model->getImmatureBalance());
         connect(model, SIGNAL(balanceChanged(qint64, qint64, qint64, qint64)), this, SLOT(setBalance(qint64, qint64, qint64, qint64)));
 
@@ -206,6 +336,17 @@ void OverviewPage::setModel(WalletModel *model)
 
     // update the display unit, to not use the default ("BTC")
     updateDisplayUnit();
+}
+
+void OverviewPage::transactionModelConfirmationsChanged()
+{
+    ui->listTransactions->viewport()->update();
+}
+
+void OverviewPage::transactionModelRefreshCompleted()
+{
+    filter->sort(TransactionTableModel::Status, Qt::DescendingOrder);
+    filter->setDynamicSortFilter(true);
 }
 
 void OverviewPage::updateDisplayUnit()

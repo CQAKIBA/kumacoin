@@ -65,6 +65,8 @@ using namespace std;
 
 map<string, string> mapArgs;
 map<string, vector<string> > mapMultiArgs;
+static map<string, string> commandLineArgs;
+static map<string, vector<string> > commandLineMultiArgs;
 bool fDebug = false;
 bool fDebugNet = false;
 bool fPrintToConsole = false;
@@ -289,7 +291,7 @@ string vstrprintf(const char *format, va_list ap)
     char* p = buffer;
     int limit = sizeof(buffer);
     int ret;
-    loop
+    for (;;)
     {
         va_list arg_ptr;
         va_copy(arg_ptr, ap);
@@ -349,7 +351,7 @@ void ParseString(const string& str, char c, vector<string>& v)
         return;
     string::size_type i1 = 0;
     string::size_type i2;
-    loop
+    for (;;)
     {
         i2 = str.find(c, i1);
         if (i2 == str.npos)
@@ -509,7 +511,7 @@ vector<unsigned char> ParseHex(const char* psz)
 {
     // convert hex dump to vector
     vector<unsigned char> vch;
-    loop
+    for (;;)
     {
         while (isspace(*psz))
             psz++;
@@ -540,7 +542,8 @@ static void InterpretNegativeSetting(string name, map<string, string>& mapSettin
         positive.append(name.begin()+3, name.end());
         if (mapSettingsRet.count(positive) == 0)
         {
-            bool value = !GetBoolArg(name);
+            const string& argument = mapSettingsRet.at(name);
+            bool value = !argument.empty() && atoi(argument.c_str()) == 0;
             mapSettingsRet[positive] = (value ? "1" : "0");
         }
     }
@@ -553,7 +556,7 @@ void ParseParameters(int argc, const char* const argv[])
     for (int i = 1; i < argc; i++)
     {
         char psz[10000];
-        strlcpy(psz, argv[i], sizeof(psz));
+        kuma_strlcpy(psz, argv[i], sizeof(psz));
         char* pszValue = (char*)"";
         if (strchr(psz, '='))
         {
@@ -582,13 +585,18 @@ void ParseParameters(int argc, const char* const argv[])
         {
             std::string singleDash(name.begin()+1, name.end());
             if (mapArgs.count(singleDash) == 0)
+            {
                 mapArgs[singleDash] = entry.second;
+                mapMultiArgs[singleDash] = mapMultiArgs[name];
+            }
             name = singleDash;
         }
 
         // interpret -nofoo as -foo=0 (and -nofoo=0 as -foo=1) as long as -foo not set
         InterpretNegativeSetting(name, mapArgs);
     }
+    commandLineArgs = mapArgs;
+    commandLineMultiArgs = mapMultiArgs;
 }
 
 std::string GetArg(const std::string& strArg, const std::string& strDefault)
@@ -963,7 +971,7 @@ string DecodeBase32(const string& str)
 
 bool WildcardMatch(const char* psz, const char* mask)
 {
-    loop
+    for (;;)
     {
         switch (*mask)
         {
@@ -1116,16 +1124,20 @@ const boost::filesystem::path &GetDataDir(bool fNetSpecific)
 boost::filesystem::path GetConfigFile()
 {
     boost::filesystem::path pathConfigFile(GetArg("-conf", "kumacoin.conf"));
-    if (!pathConfigFile.is_complete()) pathConfigFile = GetDataDir(false) / pathConfigFile;
+    if (!pathConfigFile.is_absolute()) pathConfigFile = GetDataDir(false) / pathConfigFile;
     return pathConfigFile;
 }
 
 void ReadConfigFile(map<string, string>& mapSettingsRet,
-                    map<string, vector<string> >& mapMultiSettingsRet)
+                    map<string, vector<string> >& mapMultiSettingsRet, bool requireReadable)
 {
     boost::filesystem::ifstream streamConfig(GetConfigFile());
     if (!streamConfig.good())
-        return; // No bitcoin.conf file is OK
+    {
+        if (requireReadable)
+            throw std::runtime_error("Cannot read kumacoin.conf");
+        return; // No config file is required at startup.
+    }
 
     set<string> setOptions;
     setOptions.insert("*");
@@ -1144,10 +1156,17 @@ void ReadConfigFile(map<string, string>& mapSettingsRet,
     }
 }
 
+void ReadCurrentConfig(map<string, string>& settings, map<string, vector<string> >& multiSettings)
+{
+    settings = commandLineArgs;
+    multiSettings = commandLineMultiArgs;
+    ReadConfigFile(settings, multiSettings, true);
+}
+
 boost::filesystem::path GetPidFile()
 {
     boost::filesystem::path pathPidFile(GetArg("-pid", "KumaCoind.pid"));
-    if (!pathPidFile.is_complete()) pathPidFile = GetDataDir() / pathPidFile;
+    if (!pathPidFile.is_absolute()) pathPidFile = GetDataDir() / pathPidFile;
     return pathPidFile;
 }
 
