@@ -255,7 +255,7 @@
         <item alignment="Qt::AlignLeft|Qt::AlignBottom">
          <widget class="QLabel" name="unofficialLabel">
           <property name="font">
-           <font><family>MS P Gothic</family><pointsize>9</pointsize></font>
+           <font><family>MS PGothic</family><pointsize>9</pointsize></font>
           </property>
           <property name="textFormat"><enum>Qt::PlainText</enum></property>
           <property name="styleSheet">
