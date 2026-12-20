@@ -45,10 +45,12 @@ gui)
     make -j4
     make install
     cd "$build_root/app-build"
+    arch_flags=()
+    if [ "$arch" = aarch64 ]; then arch_flags=(-after QMAKE_CXXFLAGS-=-msse2 QMAKE_CFLAGS-=-msse2); fi
     "$build_root/qt/bin/qmake" "$source_dir/kumacoin-qt.pro" USE_UPNP=- CONFIG+=release CONFIG+=c++17 \
         QMAKE_LRELEASE=/usr/lib/qt5/bin/lrelease QMAKE_LFLAGS+=-static \
         "QMAKE_LIBDIR+=$build_root/deps/lib" "QTPLUGIN+=qxcb qoffscreen" \
-        'QMAKE_LIBS+=-lexpat -luuid -lpng16 -lbrotlidec -lbrotlicommon -lbz2 -lz'
+        'QMAKE_LIBS+=-lexpat -luuid -lpng16 -lbrotlidec -lbrotlicommon -lbz2 -lz' "${arch_flags[@]}"
     make -j4
     binary="$build_root/app-build/kumacoin-qt"
     name=kumacoin-qt
