@@ -11,6 +11,7 @@
 #include "editaddressdialog.h"
 #include "optionsmodel.h"
 #include "guiutil.h"
+#include "util.h"
 
 #include <QScrollBar>
 #include <QComboBox>
@@ -158,9 +159,17 @@ void TransactionView::setModel(WalletModel *model)
     this->model = model;
     if(model)
     {
+        TransactionTableModel *transactionModel = model->getTransactionTableModel();
         transactionProxyModel = new TransactionFilterProxy(this);
-        transactionProxyModel->setSourceModel(model->getTransactionTableModel());
-        transactionProxyModel->setDynamicSortFilter(true);
+        transactionProxyModel->setDynamicSortFilter(!transactionModel->isRefreshing());
+        transactionProxyModel->setSourceModel(transactionModel);
+        connect(transactionModel, SIGNAL(refreshCompleted()), this, SLOT(transactionModelRefreshCompleted()));
+        connect(transactionModel, &TransactionTableModel::historyReloadStarted, this, [this]() {
+            transactionProxyModel->setDynamicSortFilter(false);
+            transactionView->setSortingEnabled(false);
+            transactionProxyModel->sort(-1);
+        });
+        connect(transactionModel, SIGNAL(confirmationsChanged()), this, SLOT(transactionModelConfirmationsChanged()));
         transactionProxyModel->setSortCaseSensitivity(Qt::CaseInsensitive);
         transactionProxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
 
@@ -170,8 +179,8 @@ void TransactionView::setModel(WalletModel *model)
         transactionView->setAlternatingRowColors(true);
         transactionView->setSelectionBehavior(QAbstractItemView::SelectRows);
         transactionView->setSelectionMode(QAbstractItemView::ExtendedSelection);
-        transactionView->setSortingEnabled(true);
-        transactionView->sortByColumn(TransactionTableModel::Status, Qt::DescendingOrder);
+        transactionView->horizontalHeader()->setSortIndicator(TransactionTableModel::Status, Qt::DescendingOrder);
+        transactionView->setSortingEnabled(!transactionModel->isRefreshing());
         transactionView->verticalHeader()->hide();
 
         transactionView->horizontalHeader()->resizeSection(
@@ -180,11 +189,31 @@ void TransactionView::setModel(WalletModel *model)
                 TransactionTableModel::Date, 120);
         transactionView->horizontalHeader()->resizeSection(
                 TransactionTableModel::Type, 120);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 0, 0)
+        transactionView->horizontalHeader()->setSectionResizeMode(
+                TransactionTableModel::ToAddress, QHeaderView::Stretch);
+#else
         transactionView->horizontalHeader()->setResizeMode(
                 TransactionTableModel::ToAddress, QHeaderView::Stretch);
+#endif
         transactionView->horizontalHeader()->resizeSection(
                 TransactionTableModel::Amount, 100);
     }
+}
+
+void TransactionView::transactionModelRefreshCompleted()
+{
+    int64 startMillis = GetTimeMillis();
+    transactionView->setSortingEnabled(true);
+    transactionProxyModel->setDynamicSortFilter(true);
+    OutputDebugStringF("wallet-ui-initial-sort rows=%d elapsed_ms=%d\n",
+                       transactionProxyModel->rowCount(),
+                       (int)(GetTimeMillis() - startMillis));
+}
+
+void TransactionView::transactionModelConfirmationsChanged()
+{
+    transactionView->viewport()->update();
 }
 
 void TransactionView::chooseDate(int idx)

@@ -69,6 +69,28 @@ Value getpeerinfo(const Array& params, bool fHelp)
     return ret;
 }
 
+Value reloadnetwork(const Array& params, bool fHelp)
+{
+    if (fHelp || !params.empty())
+        throw runtime_error(
+            "reloadnetwork\n"
+            "Reload proxy, socks, tor, externalip, dnsseed and seednode from kumacoin.conf.\n"
+            "Existing connections remain open. Listening sockets and other settings require restart.");
+    ReloadNetworkConfig();
+    return "Network configuration reloaded";
+}
+
+Value reconnectnetwork(const Array& params, bool fHelp)
+{
+    if (fHelp || !params.empty())
+        throw runtime_error(
+            "reconnectnetwork\n"
+            "Queue configured seeds again and reconnect outbound peers. Inbound peers remain connected.");
+    Object result;
+    result.push_back(Pair("outbound_marked_for_disconnect", RestartPeerDiscovery()));
+    return result;
+}
+
 extern CCriticalSection cs_mapAlerts;
 extern map<uint256, CAlert> mapAlerts;
  

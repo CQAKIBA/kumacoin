@@ -65,6 +65,8 @@ private slots:
     void editLabel();
     void copyLabel();
     void copyAmount();
+    void transactionModelRefreshCompleted();
+    void transactionModelConfirmationsChanged();
 
 signals:
     void doubleClicked(const QModelIndex&);

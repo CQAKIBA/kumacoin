@@ -8,6 +8,7 @@ class CWallet;
 class TransactionTablePriv;
 class TransactionRecord;
 class WalletModel;
+class QTimer;
 
 /** UI model for the transaction table of a wallet.
  */
@@ -55,12 +56,30 @@ public:
     QVariant data(const QModelIndex &index, int role) const;
     QVariant headerData(int section, Qt::Orientation orientation, int role) const;
     QModelIndex index(int row, int column, const QModelIndex & parent = QModelIndex()) const;
+    bool isRefreshing() const;
+    bool isRecentPayment(int row, qint64 cutoff) const;
+    bool historyAutoUpdate() const { return autoHistory; }
+    void setHistoryAutoUpdate(bool enabled);
+    int miningHistoryDays() const { return requestedMiningDays; }
+    void setMiningHistoryDays(int days);
+    QString historyUpdateText() const;
+    bool historyUpdateBusy() const { return historyBusy; }
 private:
     CWallet* wallet;
     WalletModel *walletModel;
     QStringList columns;
     TransactionTablePriv *priv;
     int cachedNumBlocks;
+    mutable bool measuringStatusSortReads;
+    mutable unsigned int statusSortRoleReads;
+    qint64 lastConfirmationPollMillis;
+    bool autoHistory;
+    bool historyInitialized;
+    bool historyBusy;
+    bool historySorting;
+    int historyPercent;
+    int requestedMiningDays;
+    QTimer *historyTimer;
 
     QString lookupAddress(const std::string &address, bool tooltip) const;
     QVariant addressColor(const TransactionRecord *wtx) const;
@@ -74,9 +93,20 @@ private:
     QVariant txAddressDecoration(const TransactionRecord *wtx) const;
 
 public slots:
+    void refreshHistory();
+    void refreshHistoryAutomatically();
+    void finishInitialHistory();
     void updateTransaction(const QString &hash, int status);
     void updateConfirmations();
     void updateDisplayUnit();
+    void loadMoreWalletTransactions();
+
+signals:
+    void historyReloadStarted();
+    void historyUpdateStateChanged();
+    void confirmationsChanged();
+
+    void refreshCompleted();
 
     friend class TransactionTablePriv;
 };

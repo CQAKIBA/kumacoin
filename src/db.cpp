@@ -9,6 +9,7 @@
 #include "util.h"
 #include "main.h"
 #include "kernel.h"
+#include "ui_interface.h"
 #include <boost/version.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
@@ -69,11 +70,11 @@ bool CDBEnv::Open(boost::filesystem::path pathEnv_)
         return false;
 
     pathEnv = pathEnv_;
-    filesystem::path pathDataDir = pathEnv;
+    boost::filesystem::path pathDataDir = pathEnv;
     strPath = pathDataDir.string();
-    filesystem::path pathLogDir = pathDataDir / "database";
-    filesystem::create_directory(pathLogDir);
-    filesystem::path pathErrorFile = pathDataDir / "db.log";
+    boost::filesystem::path pathLogDir = pathDataDir / "database";
+    boost::filesystem::create_directory(pathLogDir);
+    boost::filesystem::path pathErrorFile = pathDataDir / "db.log";
     printf("dbenv.open LogDir=%s ErrorFile=%s\n", pathLogDir.string().c_str(), pathErrorFile.string().c_str());
 
     unsigned int nEnvFlags = 0;
@@ -89,7 +90,8 @@ bool CDBEnv::Open(boost::filesystem::path pathEnv_)
     dbenv.set_lk_max_objects(10000);
     dbenv.set_errfile(fopen(pathErrorFile.string().c_str(), "a")); /// debug
     dbenv.set_flags(DB_AUTO_COMMIT, 1);
-    dbenv.set_flags(DB_TXN_WRITE_NOSYNC, 1);
+    if (GetBoolArg("-dbnosync", false))
+        dbenv.set_flags(DB_TXN_WRITE_NOSYNC, 1);
 //    dbenv.log_set_config(DB_LOG_AUTO_REMOVE, 1);
     int ret = dbenv.open(strPath.c_str(),
                      DB_CREATE     |
@@ -598,7 +600,7 @@ CBlockIndex static * InsertBlockIndex(uint256 hash)
         return NULL;
 
     // Return existing
-    map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hash);
+    BlockIndexMap::iterator mi = mapBlockIndex.find(hash);
     if (mi != mapBlockIndex.end())
         return (*mi).second;
 
@@ -621,6 +623,7 @@ bool CTxDB::LoadBlockIndex()
         return true;
 
     // Calculate bnChainTrust
+    int64 nTrustStart = GetTimeMillis();
     vector<pair<int, CBlockIndex*> > vSortedByHeight;
     vSortedByHeight.reserve(mapBlockIndex.size());
     BOOST_FOREACH(const PAIRTYPE(uint256, CBlockIndex*)& item, mapBlockIndex)
@@ -629,6 +632,9 @@ bool CTxDB::LoadBlockIndex()
         vSortedByHeight.push_back(make_pair(pindex->nHeight, pindex));
     }
     sort(vSortedByHeight.begin(), vSortedByHeight.end());
+    size_t rebuilt = 0;
+    int64 nextProgress = GetTimeMillis() + 1000;
+    uiInterface.InitMessage(_("Rebuilding chain trust..."));
     BOOST_FOREACH(const PAIRTYPE(int, CBlockIndex*)& item, vSortedByHeight)
     {
         CBlockIndex* pindex = item.second;
@@ -637,7 +643,16 @@ bool CTxDB::LoadBlockIndex()
         pindex->nStakeModifierChecksum = GetStakeModifierChecksum(pindex);
         if (!CheckStakeModifierCheckpoints(pindex->nHeight, pindex->nStakeModifierChecksum))
             return error("CTxDB::LoadBlockIndex() : Failed stake modifier checkpoint height=%d, modifier=0x%016"PRI64x, pindex->nHeight, pindex->nStakeModifier);
+        if (++rebuilt % 256 == 0 && GetTimeMillis() >= nextProgress)
+        {
+            uiInterface.InitMessage(strprintf("%s %"PRIu64"/%"PRIu64" [%u%%]",
+                _("Rebuilding chain trust...").c_str(), (uint64)rebuilt,
+                (uint64)vSortedByHeight.size(), (unsigned int)(100 * rebuilt / vSortedByHeight.size())));
+            nextProgress = GetTimeMillis() + 1000;
+        }
     }
+    printf("Rebuilt chain trust for %"PRIszu" block index entries in %"PRI64d"ms\n",
+           vSortedByHeight.size(), GetTimeMillis() - nTrustStart);
 
     // Load hashBestChain pointer to end of best chain
     if (!ReadHashBestChain(hashBestChain))
@@ -671,6 +686,8 @@ bool CTxDB::LoadBlockIndex()
     if (nCheckDepth > nBestHeight)
         nCheckDepth = nBestHeight;
     printf("Verifying last %i blocks at level %i\n", nCheckDepth, nCheckLevel);
+    int64 nVerifyStart = GetTimeMillis();
+    unsigned int nCheckedBlocks = 0;
     CBlockIndex* pindexFork = NULL;
     map<pair<unsigned int, unsigned int>, CBlockIndex*> mapBlockPos;
     for (CBlockIndex* pindex = pindexBest; pindex && pindex->pprev; pindex = pindex->pprev)
@@ -776,7 +793,10 @@ bool CTxDB::LoadBlockIndex()
                 }
             }
         }
+        ++nCheckedBlocks;
     }
+    printf("Checked %u blocks at level %d (depth %d) in %"PRI64d"ms\n",
+           nCheckedBlocks, nCheckLevel, nCheckDepth, GetTimeMillis() - nVerifyStart);
     if (pindexFork && !fRequestShutdown)
     {
         // Reorg back to the fork
@@ -795,6 +815,20 @@ bool CTxDB::LoadBlockIndex()
 
 bool CTxDB::LoadBlockIndexGuts()
 {
+    int64 nStart = GetTimeMillis();
+    uint64 loaded = 0;
+    uint64 estimate = 0;
+    uint256 bestHash;
+    CDiskBlockIndex best;
+    if (ReadHashBestChain(bestHash) && Read(make_pair(string("blockindex"), bestHash), best) && best.nHeight >= 0)
+        estimate = (uint64)best.nHeight + 1;
+    int64 nextProgress = GetTimeMillis() + 1000;
+    unsigned int nBlockIndexEntries = 0;
+    int64 nCursorReadMillis = 0;
+    int64 nDeserializeMillis = 0;
+    int64 nIndexBuildMillis = 0;
+    int64 nStakeSeenMillis = 0;
+
     // Get database cursor
     Dbc* pcursor = GetCursor();
     if (!pcursor)
@@ -802,14 +836,16 @@ bool CTxDB::LoadBlockIndexGuts()
 
     // Load mapBlockIndex
     unsigned int fFlags = DB_SET_RANGE;
-    loop
+    for (;;)
     {
         // Read next record
         CDataStream ssKey(SER_DISK, CLIENT_VERSION);
         if (fFlags == DB_SET_RANGE)
             ssKey << make_pair(string("blockindex"), uint256(0));
         CDataStream ssValue(SER_DISK, CLIENT_VERSION);
+        int64 nReadStart = GetTimeMillis();
         int ret = ReadAtCursor(pcursor, ssKey, ssValue, fFlags);
+        nCursorReadMillis += GetTimeMillis() - nReadStart;
         fFlags = DB_NEXT;
         if (ret == DB_NOTFOUND)
             break;
@@ -819,14 +855,18 @@ bool CTxDB::LoadBlockIndexGuts()
         // Unserialize
 
         try {
+        int64 nDeserializeStart = GetTimeMillis();
         string strType;
         ssKey >> strType;
         if (strType == "blockindex" && !fRequestShutdown)
         {
             CDiskBlockIndex diskindex;
             ssValue >> diskindex;
+            nDeserializeMillis += GetTimeMillis() - nDeserializeStart;
+            ++nBlockIndexEntries;
 
             // Construct block index object
+            int64 nIndexBuildStart = GetTimeMillis();
             CBlockIndex* pindexNew = InsertBlockIndex(diskindex.GetBlockHash());
             pindexNew->pprev          = InsertBlockIndex(diskindex.hashPrev);
             pindexNew->pnext          = InsertBlockIndex(diskindex.hashNext);
@@ -854,8 +894,23 @@ bool CTxDB::LoadBlockIndexGuts()
                 return error("LoadBlockIndex() : CheckIndex failed at %d", pindexNew->nHeight);
 
             // ppcoin: build setStakeSeen
+            int64 nStakeSeenStart = GetTimeMillis();
             if (pindexNew->IsProofOfStake())
                 setStakeSeen.insert(make_pair(pindexNew->prevoutStake, pindexNew->nStakeTime));
+            nStakeSeenMillis += GetTimeMillis() - nStakeSeenStart;
+            nIndexBuildMillis += GetTimeMillis() - nIndexBuildStart;
+            if (++loaded % 256 == 0 && GetTimeMillis() >= nextProgress)
+            {
+                // The active chain height omits side branches stored in the index.
+                if (estimate && loaded < estimate)
+                    uiInterface.InitMessage(strprintf("%s %"PRIu64"/~%"PRIu64" [%u%%]",
+                        _("Loading block index...").c_str(), loaded, estimate,
+                        (unsigned int)(100 * loaded / estimate)));
+                else
+                    uiInterface.InitMessage(strprintf("%s %"PRIu64,
+                        _("Loading block index...").c_str(), loaded));
+                nextProgress = GetTimeMillis() + 1000;
+            }
         }
         else
         {
@@ -867,6 +922,9 @@ bool CTxDB::LoadBlockIndexGuts()
         }
     }
     pcursor->close();
+    printf("Loaded %u block index entries in %"PRI64d"ms (cursor=%"PRI64d"ms deserialize=%"PRI64d"ms index-build=%"PRI64d"ms stake-seen=%"PRI64d"ms)\n",
+           nBlockIndexEntries, GetTimeMillis() - nStart,
+           nCursorReadMillis, nDeserializeMillis, nIndexBuildMillis, nStakeSeenMillis);
 
     return true;
 }

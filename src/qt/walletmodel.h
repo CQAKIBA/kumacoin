@@ -56,6 +56,8 @@ public:
     TransactionTableModel *getTransactionTableModel();
 
     qint64 getBalance() const;
+    bool hasBalanceResult() const { return balanceAvailable; }
+    qint64 getUtxoCount() const { return cachedUtxoCount; }
     qint64 getStake() const;
     qint64 getUnconfirmedBalance() const;
     qint64 getImmatureBalance() const;
@@ -125,6 +127,7 @@ private:
     qint64 cachedStake;
     qint64 cachedUnconfirmedBalance;
     qint64 cachedImmatureBalance;
+    qint64 cachedUtxoCount;
     qint64 cachedNumTransactions;
     EncryptionStatus cachedEncryptionStatus;
     int cachedNumBlocks;
@@ -133,7 +136,17 @@ private:
 
     void subscribeToCoreSignals();
     void unsubscribeFromCoreSignals();
-    void checkBalanceChanged();
+    class BalanceWorker;
+    BalanceWorker *balanceWorker;
+    bool balancePending;
+    bool balanceRunning;
+    qint64 nextBalanceUpdate;
+    bool balanceAvailable;
+    int lastBalanceProgress;
+    void requestBalanceUpdate();
+
+private slots:
+    void balanceCalculationFinished();
 
 
 public slots:
@@ -147,6 +160,7 @@ public slots:
     void pollBalanceChanged();
 
 signals:
+    void balanceCalculationStateChanged(const QString &state);
     // Signal that balance in wallet changed
     void balanceChanged(qint64 balance, qint64 stake, qint64 unconfirmedBalance, qint64 immatureBalance);
 

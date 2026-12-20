@@ -1,3 +1,5 @@
+**KumaCoin 非公式改造版** — [公式版からの変更点](unofficial_mod.md)
+
 
 KumaCoin (KumaCoin)
 
