@@ -77,7 +77,8 @@ set +e
 if [ "$variant" = gui ]; then
     timeout 25s xvfb-run -a "$pkg/$name" -datadir="$data" -testnet -listen=0 -dnsseed=0 -discover=0 -connect=127.0.0.1:1 -staking=0
 else
-    timeout 25s "$pkg/$name" -datadir="$data" -testnet -listen=0 -dnsseed=0 -discover=0 -connect=127.0.0.1:1 -staking=0 -printtoconsole > "$data/startup.txt"
+    rpc_password=$(openssl rand -hex 24)
+    timeout 25s "$pkg/$name" -datadir="$data" -testnet -rpcuser=static-smoke -rpcpassword="$rpc_password" -listen=0 -dnsseed=0 -discover=0 -connect=127.0.0.1:1 -staking=0 -printtoconsole > "$data/startup.txt"
 fi
 status=$?
 set -e
