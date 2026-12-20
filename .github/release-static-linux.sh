@@ -11,7 +11,7 @@ sudo apt-get install -y --no-install-recommends \
 case "$variant" in
 cui)
     mkdir -p "$source_dir/src/obj"
-    make -C "$source_dir/src" -f makefile.unix -j4 USE_UPNP=- STATIC=all CXXFLAGS="-std=c++17 -g0"
+    make -C "$source_dir/src" -f makefile.unix -j4 USE_UPNP=- STATIC=all LDFLAGS=-static CXXFLAGS="-std=c++17 -g0"
     binary="$source_dir/src/kumacoind"
     name=kumacoind
     ;;
@@ -39,7 +39,7 @@ gui)
     cd qt-build
     ../qt-src/configure -prefix "$build_root/qt" -opensource -confirm-license -release -static \
         -nomake examples -nomake tests -no-opengl -no-feature-vulkan -no-dbus -no-glib -no-icu -no-openssl \
-        -qt-zlib -qt-libpng -qt-libjpeg -qt-pcre -qt-freetype -qt-harfbuzz -xcb -fontconfig \
+        -qt-zlib -qt-libpng -qt-libjpeg -qt-pcre -system-freetype -qt-harfbuzz -xcb -fontconfig \
         -no-eglfs -no-kms -no-gbm -no-linuxfb -no-cups -no-libproxy -no-sql-sqlite -no-feature-gtk3 \
         -I "$build_root/deps/include" -L "$build_root/deps/lib"
     make -j4
