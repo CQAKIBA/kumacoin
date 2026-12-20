@@ -11,5 +11,6 @@ Proof of Stake has a minimum coin age of 5 days with maturation age of 40 days.
 
 Starts at random 1 to 5000 coins per block for the first 30k blocks, next random 500 to 2000 coins per block, then halves and halves every 1051200 blocks thereafter.
 
+[ソロマイニング手順書](solo-mining_instructions.md)
 
 
