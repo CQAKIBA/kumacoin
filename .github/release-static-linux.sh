@@ -50,7 +50,7 @@ gui)
     "$build_root/qt/bin/qmake" "$source_dir/kumacoin-qt.pro" USE_UPNP=- CONFIG+=release CONFIG+=c++17 \
         QMAKE_LRELEASE=/usr/lib/qt5/bin/lrelease QMAKE_LFLAGS+=-static \
         "QMAKE_LIBDIR+=$build_root/deps/lib" "QTPLUGIN+=qxcb qoffscreen" \
-        'QMAKE_LIBS+=-lexpat -luuid -lpng16 -lbrotlidec -lbrotlicommon -lbz2 -lz' "${arch_flags[@]}"
+        'QMAKE_LIBS+=-lexpat -luuid -lpng16 -lbrotlidec -lbrotlicommon -lbz2 -lz -lxcb-util -lXau -lXdmcp' "${arch_flags[@]}"
     make -j4
     binary="$build_root/app-build/kumacoin-qt"
     name=kumacoin-qt
