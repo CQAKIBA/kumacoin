@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          ref: a2123dd5f130d8ad4f55e684a8ba84351ddbd6b1
+          ref: 590b0e12c6b370b54fd3cc5053565cd312cf2372
           path: release-source
       - name: Build, verify and package
         run: bash .github/release-static-linux.sh "${{ matrix.variant }}" "$GITHUB_WORKSPACE/release-source"

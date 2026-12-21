@@ -73,7 +73,7 @@ esac
 pkg=$(mktemp -d)
 install -m 755 "$binary" "$pkg/$name"
 strip "$pkg/$name"
-install -m 644 "$source_dir/COPYING" "$source_dir/unofficial_mod.md" "$pkg/"
+install -m 644 "$source_dir/COPYING" "$source_dir/unofficial_mod.md" "$source_dir/FAUCET.md" "$pkg/"
 data=$(mktemp -d)
 set +e
 if [ "$variant" = gui ]; then
@@ -88,6 +88,6 @@ test "$status" -eq 124
 grep -rE 'mapWallet.size\(\)|Done loading|ThreadSocketHandler started' "$data" --include=debug.log --include=startup.txt
 mkdir -p "$GITHUB_WORKSPACE/release-assets"
 out="$GITHUB_WORKSPACE/release-assets/$name-linux-$arch.tar.gz"
-tar -czf "$out" -C "$pkg" "$name" COPYING unofficial_mod.md
+tar -czf "$out" -C "$pkg" "$name" COPYING unofficial_mod.md FAUCET.md
 tar -tzf "$out"
 sha256sum "$out"
