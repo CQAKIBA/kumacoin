@@ -527,7 +527,8 @@ void ThreadFlushWalletDB(void* parg)
                     map<string, int>::iterator mi = bitdb.mapFileUseCount.find(strFile);
                     if (mi != bitdb.mapFileUseCount.end())
                     {
-                        printf("Flushing wallet.dat\n");
+                        if (fLogPerformance)
+                            printf("Flushing wallet.dat\n");
                         nLastFlushed = nWalletDBUpdated;
                         int64 nStart = GetTimeMillis();
 
@@ -538,8 +539,9 @@ void ThreadFlushWalletDB(void* parg)
 
                         bitdb.mapFileUseCount.erase(mi++);
                         const int64 finished = GetTimeMillis();
-                        printf("Flushed wallet.dat %"PRI64d"ms sync-wallet-flush close_ms=%"PRId64" checkpoint_lsn_ms=%"PRId64"\n",
-                               finished - nStart, closed - nStart, finished - closed);
+                        if (fLogPerformance)
+                            printf("Flushed wallet.dat %"PRI64d"ms sync-wallet-flush close_ms=%"PRId64" checkpoint_lsn_ms=%"PRId64"\n",
+                                   finished - nStart, closed - nStart, finished - closed);
                     }
                 }
             }

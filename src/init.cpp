@@ -9,6 +9,7 @@
 #include "bitcoinrpc.h"
 #include "net.h"
 #include "init.h"
+#include "faucet.h"
 #include "util.h"
 #include "ui_interface.h"
 #include "checkpoints.h"
@@ -276,6 +277,7 @@ std::string HelpMessage()
         "  -debug                 " + _("Output extra debugging information. Implies all other -debug* options") + "\n" +
         "  -debuglog              " + _("Set debug.log path") + "\n" +
         "  -debugnet              " + _("Output extra network debugging information") + "\n" +
+        "  -logperformance        " + _("Enable detailed performance diagnostics (default: 0)") + "\n" +
         "  -logtimestamps         " + _("Prepend debug output with timestamp") + "\n" +
         "  -shrinkdebugfile       " + _("Shrink debug.log file on client startup (default: 1 when no -debug)") + "\n" +
         "  -printtoconsole        " + _("Send trace/debug info to console instead of debug.log file") + "\n" +
@@ -293,6 +295,12 @@ std::string HelpMessage()
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -salvagewallet         " + _("Attempt to recover private keys from a corrupt wallet.dat") + "\n" +
+        "  -faucet=<0|1>          " + _("Enable automatic faucet payouts (default: 0)") + "\n" +
+        "  -faucetmin=<amount>    " + _("Minimum faucet payout in KUMA") + "\n" +
+        "  -faucetmax=<amount>    " + _("Maximum faucet payout in KUMA") + "\n" +
+        "  -faucetdaily=<amount>  " + _("Faucet spending limit over the last 24 hours in KUMA, including fees") + "\n" +
+        "  -faucetminreceived=<amount> " + _("Minimum competing payment that cancels a payout (default: faucetmin)") + "\n" +
+        "  -faucetminbalance=<amount>  " + _("Wallet balance to retain after faucet payouts (default: 0)") + "\n" +
         "  -checkblocks=<n>       " + _("How many blocks to check at startup (default: 2500, 0 = all)") + "\n" +
         "  -checklevel=<n>        " + _("How thorough the block verification is (0-6, default: 1)") + "\n" +
         "  -historyautoupdate=<n> " + _("Automatically refresh the Qt transaction history (0 or 1, default: 1)") + "\n" +
@@ -437,6 +445,7 @@ bool AppInit2()
 
     // ********************************************************* Step 3: parameter-to-internal-flags
 
+    fLogPerformance = GetBoolArg("-logperformance", false);
     fDebug = GetBoolArg("-debug");
 
     // -debug implies fDebug*
@@ -1068,6 +1077,9 @@ bool AppInit2()
     printf("setKeyPool.size() = %"PRIszu"\n",      pwalletMain->setKeyPool.size());
     printf("mapWallet.size() = %"PRIszu"\n",       pwalletMain->mapWallet.size());
     printf("mapAddressBook.size() = %"PRIszu"\n",  pwalletMain->mapAddressBook.size());
+
+    if (Faucet::Initialize())
+        nLocalServices |= NODE_FAUCET;
 
     if (!NewThread(StartNode, NULL))
         InitError(_("Error: could not start node"));

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "net.h"
+#include "faucet.h"
 #include "bitcoinrpc.h"
 #include "alert.h"
 #include "wallet.h"
@@ -88,6 +89,23 @@ Value reconnectnetwork(const Array& params, bool fHelp)
             "Queue configured seeds again and reconnect outbound peers. Inbound peers remain connected.");
     Object result;
     result.push_back(Pair("outbound_marked_for_disconnect", RestartPeerDiscovery()));
+    return result;
+}
+
+Value giveme(const Array& params, bool fHelp)
+{
+    if (fHelp || (params.size() != 0 && (params.size() != 1 || params[0].get_str() != "status")))
+        throw runtime_error("giveme [status]\nRequest a faucet payment or show the last request status.");
+
+    string error;
+    if (params.empty() && !Faucet::StartRequest(error))
+        throw JSONRPCError(RPC_MISC_ERROR, error);
+    const auto state = Faucet::GetRequestState();
+    Object result;
+    result.push_back(Pair("status", state == Faucet::RequestState::Pending ? "pending" :
+                         state == Faucet::RequestState::Accepted ? "accepted" :
+                         state == Faucet::RequestState::Rejected ? "rejected" : "failed"));
+    result.push_back(Pair("address", Faucet::GetRequestAddress()));
     return result;
 }
 

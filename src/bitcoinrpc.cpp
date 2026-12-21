@@ -243,6 +243,7 @@ static const CRPCCommand vRPCCommands[] =
     { "getpeerinfo",            &getpeerinfo,            true,   false },
     { "reloadnetwork",          &reloadnetwork,          true,   true },
     { "reconnectnetwork",       &reconnectnetwork,       true,   true },
+    { "giveme",                 &giveme,                 true,   true },
     { "getdifficulty",          &getdifficulty,          true,   false },
     { "getgenerate",            &getgenerate,            true,   false },
     { "setgenerate",            &setgenerate,            true,   false },

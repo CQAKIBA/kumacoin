@@ -27,6 +27,7 @@
 #include "notificator.h"
 #include "guiutil.h"
 #include "rpcconsole.h"
+#include "faucet.h"
 #include "wallet.h"
 
 #ifdef Q_OS_MAC
@@ -68,6 +69,30 @@
 extern CWallet* pwalletMain;
 extern unsigned int nTargetSpacing;
 double GetPoSKernelPS();
+
+class FaucetRequestWorker : public QThread
+{
+public:
+    explicit FaucetRequestWorker(QObject *parent) : QThread(parent) {}
+
+    bool submitted = false;
+    std::string error;
+
+protected:
+    void run() override
+    {
+        submitted = false;
+        error.clear();
+        try
+        {
+            submitted = Faucet::StartRequest(error);
+        }
+        catch(const std::exception &exception)
+        {
+            error = exception.what();
+        }
+    }
+};
 
 class StakeWeightWorker : public QThread
 {
@@ -255,6 +280,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
 
 BitcoinGUI::~BitcoinGUI()
 {
+    faucetWorker->wait();
     stakeWeightWorker->wait();
     if(trayIcon) // Hide tray icon, as deleting will let it linger until quit (on Ubuntu)
         trayIcon->hide();
@@ -399,6 +425,76 @@ void BitcoinGUI::createMenuBar()
     refreshHistoryAction = appMenuBar->addAction(tr("履歴更新"));
     refreshHistoryAction->setEnabled(false);
     connect(refreshHistoryAction, SIGNAL(triggered()), this, SLOT(refreshWalletHistory()));
+
+    faucetAction = appMenuBar->addAction(QStringLiteral("Give me"));
+    faucetAction->setToolTip(tr("対応ノードにKUMAの配布を依頼します"));
+    faucetWorker = new FaucetRequestWorker(this);
+    faucetPollTimer = new QTimer(this);
+    faucetPollTimer->setInterval(250);
+    connect(faucetAction, &QAction::triggered, this, &BitcoinGUI::requestFaucet);
+    connect(faucetPollTimer, &QTimer::timeout, this, &BitcoinGUI::pollFaucetRequest);
+    connect(faucetWorker, &QThread::finished, this, [this] {
+        if(!walletModel)
+            return;
+        if(!faucetWorker->submitted)
+        {
+            showFaucetResult(Faucet::RequestState::Failed, QString::fromStdString(faucetWorker->error));
+            return;
+        }
+        faucetPollTimer->start();
+        pollFaucetRequest();
+    });
+}
+
+void BitcoinGUI::requestFaucet()
+{
+    if(faucetClickLocked || !walletModel)
+        return;
+    faucetClickLocked = true;
+    faucetShowingResult = false;
+    faucetAction->setText(QStringLiteral("Give me(・ω・)"));
+    faucetAction->setToolTip(tr("対応ノードの受付を待っています"));
+    faucetWorker->start();
+}
+
+void BitcoinGUI::pollFaucetRequest()
+{
+    if (faucetShowingResult)
+    {
+        if (!Faucet::IsResultHeld())
+        {
+            faucetPollTimer->stop();
+            faucetAction->setText(QStringLiteral("Give me"));
+            faucetAction->setToolTip(tr("対応ノードにKUMAの配布を依頼します"));
+            faucetClickLocked = false;
+            faucetShowingResult = false;
+        }
+        return;
+    }
+    const Faucet::RequestState state = Faucet::GetRequestState();
+    if(state != Faucet::RequestState::Pending)
+        showFaucetResult(state);
+}
+
+void BitcoinGUI::showFaucetResult(Faucet::RequestState state, const QString &error)
+{
+    faucetShowingResult = true;
+    faucetPollTimer->start();
+    if (state == Faucet::RequestState::Accepted)
+    {
+        faucetAction->setText(QStringLiteral("Give me(｀・ω・´)"));
+        faucetAction->setToolTip(tr("受付済み。受け取り待ち"));
+    }
+    else if (state == Faucet::RequestState::Rejected)
+    {
+        faucetAction->setText(QStringLiteral("Give me(/ω・＼)"));
+        faucetAction->setToolTip(tr("依頼を送った対応ノードすべてに拒否されました"));
+    }
+    else
+    {
+        faucetAction->setText(QStringLiteral("Give me(´・ω・`)"));
+        faucetAction->setToolTip(error.isEmpty() ? tr("対応ノードから受付応答がありません") : error);
+    }
 }
 
 void BitcoinGUI::createToolBars()
@@ -459,6 +555,11 @@ void BitcoinGUI::setClientModel(ClientModel *clientModel)
 
 void BitcoinGUI::setWalletModel(WalletModel *walletModel)
 {
+    if(!walletModel)
+    {
+        faucetPollTimer->stop();
+        faucetWorker->wait();
+    }
     this->walletModel = walletModel;
     if(!walletModel)
     {

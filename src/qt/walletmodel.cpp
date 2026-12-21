@@ -110,9 +110,10 @@ public:
             if(complete || now >= nextProgress)
             {
                 const int64 elapsed = now - started;
-                OutputDebugStringF("wallet-ui-balance-worker stage=%s mode=blocking-worker scanned=%"PRIu64" elapsed_ms=%"PRId64" work_ms=%"PRId64" wait_ms=%"PRId64" chain_wait_ms=%"PRId64" slices=%"PRIu64" wallet_busy=%"PRIu64" restarts=%"PRIu64"\n",
-                                  complete ? "complete" : "progress", scanned, elapsed, workMs,
-                                  elapsed - workMs, chainWaitMs, slices, walletBusy, restarts);
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-balance-worker stage=%s mode=blocking-worker scanned=%"PRIu64" elapsed_ms=%"PRId64" work_ms=%"PRId64" wait_ms=%"PRId64" chain_wait_ms=%"PRId64" slices=%"PRIu64" wallet_busy=%"PRIu64" restarts=%"PRIu64"\n",
+                                      complete ? "complete" : "progress", scanned, elapsed, workMs,
+                                      elapsed - workMs, chainWaitMs, slices, walletBusy, restarts);
                 nextProgress = now + 10000;
             }
             if(complete)
@@ -141,7 +142,8 @@ public:
         job->chainWaitMs = 0;
         job->nextProgress = job->started + 10000;
         job->slices = job->walletBusy = job->restarts = 0;
-        OutputDebugStringF("wallet-ui-balance-worker stage=start mode=blocking-worker\n");
+        if (fLogPerformance)
+            OutputDebugStringF("wallet-ui-balance-worker stage=start mode=blocking-worker\n");
         job->status.store(Pending);
         QThread::start();
     }
@@ -519,7 +521,8 @@ static void NotifyAddressBookChanged(WalletModel *walletmodel, CWallet *wallet, 
 
 static void NotifyTransactionChanged(WalletModel *walletmodel, CWallet *wallet, const uint256 &hash, ChangeType status)
 {
-    OutputDebugStringF("NotifyTransactionChanged %s status=%i\n", hash.GetHex().c_str(), status);
+    if (fLogPerformance)
+        OutputDebugStringF("NotifyTransactionChanged %s status=%i\n", hash.GetHex().c_str(), status);
     QMetaObject::invokeMethod(walletmodel, "updateTransaction", Qt::QueuedConnection,
                               Q_ARG(QString, QString::fromStdString(hash.GetHex())),
                               Q_ARG(int, status));

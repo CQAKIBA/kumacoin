@@ -388,13 +388,13 @@ bool StakeModifierIndex::lookup(const uint256 &source, uint64 &value, int &heigh
 
 StakeModifierIndex::~StakeModifierIndex()
 {
-    if (walked || jumps || verified)
+    if (fLogPerformance && (walked || jumps || verified))
         printf("pos-modifier-index walked_blocks=%"PRIu64" jumps=%"PRIu64" verified=%"PRIu64" mismatches=%"PRIu64" verification_ms=%"PRId64"\n",
-               walked, jumps, verified, mismatches, verificationMicros / 1000);
-    if (missingSource || mainChainEnd || sideChainEnd)
+                   walked, jumps, verified, mismatches, verificationMicros / 1000);
+    if (fLogPerformance && (missingSource || mainChainEnd || sideChainEnd))
         printf("pos-modifier-miss source_not_indexed=%"PRIu64" main_chain_end=%"PRIu64
-               " side_chain_end=%"PRIu64" main_chain_end_cache_hits=%"PRIu64"\n",
-               missingSource, mainChainEnd, sideChainEnd, mainChainEndCacheHits);
+                   " side_chain_end=%"PRIu64" main_chain_end_cache_hits=%"PRIu64"\n",
+                   missingSource, mainChainEnd, sideChainEnd, mainChainEndCacheHits);
 }
 
 // ppcoin kernel protocol

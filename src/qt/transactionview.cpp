@@ -206,9 +206,10 @@ void TransactionView::transactionModelRefreshCompleted()
     int64 startMillis = GetTimeMillis();
     transactionView->setSortingEnabled(true);
     transactionProxyModel->setDynamicSortFilter(true);
-    OutputDebugStringF("wallet-ui-initial-sort rows=%d elapsed_ms=%d\n",
-                       transactionProxyModel->rowCount(),
-                       (int)(GetTimeMillis() - startMillis));
+    if (fLogPerformance)
+        OutputDebugStringF("wallet-ui-initial-sort rows=%d elapsed_ms=%d\n",
+                           transactionProxyModel->rowCount(),
+                           (int)(GetTimeMillis() - startMillis));
 }
 
 void TransactionView::transactionModelConfirmationsChanged()

@@ -233,20 +233,26 @@ int main(int argc, char *argv[])
                 // Put this in a block, so that the Model objects are cleaned up before
                 // calling Shutdown().
 
-                OutputDebugStringF("wallet-ui-startup stage=options-upgrade\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=options-upgrade\n");
                 optionsModel.Upgrade(); // Must be done after AppInit2
 
-                OutputDebugStringF("wallet-ui-startup stage=create-client-model\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=create-client-model\n");
                 ClientModel clientModel(&optionsModel);
-                OutputDebugStringF("wallet-ui-startup stage=create-wallet-model\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=create-wallet-model\n");
                 WalletModel walletModel(pwalletMain, &optionsModel);
 
-                OutputDebugStringF("wallet-ui-startup stage=attach-client-model\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=attach-client-model\n");
                 window.setClientModel(&clientModel);
-                OutputDebugStringF("wallet-ui-startup stage=attach-wallet-model\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=attach-wallet-model\n");
                 window.setWalletModel(&walletModel);
 
-                OutputDebugStringF("wallet-ui-startup stage=show-window\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=show-window\n");
                 // If -min option passed, start window minimized.
                 if(GetBoolArg("-min"))
                 {
@@ -260,15 +266,18 @@ int main(int argc, char *argv[])
                 if (splashref)
                 {
                     splashref = 0;
-                    OutputDebugStringF("wallet-ui-startup stage=finish-splash\n");
+                    if (fLogPerformance)
+                        OutputDebugStringF("wallet-ui-startup stage=finish-splash\n");
                     splash.finish(&window);
                 }
 
                 // Place this here as guiref has to be defined if we don't want to lose URIs
-                OutputDebugStringF("wallet-ui-startup stage=ipc-init\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=ipc-init\n");
                 ipcInit(argc, argv);
 
-                OutputDebugStringF("wallet-ui-startup stage=event-loop\n");
+                if (fLogPerformance)
+                    OutputDebugStringF("wallet-ui-startup stage=event-loop\n");
                 app.exec();
 
                 window.hide();

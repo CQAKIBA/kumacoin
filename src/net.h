@@ -246,6 +246,10 @@ public:
     CAddress addr;
     std::string addrName;
     std::string lastHandshakeStage;
+    uint256 faucetAck;
+    bool faucetAckRejected = false;
+    uint256 faucetRequestSent;
+    bool faucetRejectionReceived = false;
     CService addrLocal;
     int nVersion;
     int nVersionForSend; // protected by cs_vSend

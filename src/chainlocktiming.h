@@ -42,6 +42,8 @@ public:
 
     ~ChainLockTiming()
     {
+        if (!fLogPerformance)
+            return;
         releasedChain();
         if(totalWait >= 100 || totalHold >= 100)
             printf("sync-chain-lock operation=%s detail=%s wait_ms=%"PRId64" hold_ms=%"PRId64" max_hold_ms=%"PRId64" secondary_wait_ms=%"PRId64"\n",

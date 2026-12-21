@@ -804,10 +804,10 @@ bool CWalletTx::WriteToDisk()
         written = GetTimeMillis();
     }
     const int64 finished = GetTimeMillis();
-    if(!ok || finished - started >= 50)
+    if (fLogPerformance && (!ok || finished - started >= 50))
         printf("sync-wallet-write tx=%s ok=%d open_ms=%"PRId64" write_ms=%"PRId64" close_ms=%"PRId64" total_ms=%"PRId64"\n",
-               hash.ToString().substr(0,20).c_str(), (int)ok, opened - started,
-               written - opened, finished - written, finished - started);
+                   hash.ToString().substr(0,20).c_str(), (int)ok, opened - started,
+                   written - opened, finished - written, finished - started);
     return ok;
 }
 

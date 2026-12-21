@@ -15,6 +15,8 @@ class SignVerifyMessageDialog;
 class Notificator;
 class RPCConsole;
 class StakeWeightWorker;
+class FaucetRequestWorker;
+namespace Faucet { enum class RequestState; }
 
 QT_BEGIN_NAMESPACE
 class QActionGroup;
@@ -25,6 +27,7 @@ class QAbstractItemModel;
 class QModelIndex;
 class QProgressBar;
 class QStackedWidget;
+class QTimer;
 class QUrl;
 QT_END_NAMESPACE
 
@@ -80,6 +83,11 @@ private:
     QAction *overviewAction;
     QAction *historyAction;
     QAction *refreshHistoryAction;
+    QAction *faucetAction;
+    FaucetRequestWorker *faucetWorker;
+    QTimer *faucetPollTimer;
+    bool faucetClickLocked = false;
+    bool faucetShowingResult = false;
     QAction *autoHistoryAction;
     QActionGroup *miningHistoryActions;
     QAction *quitAction;
@@ -109,6 +117,9 @@ private:
     void createActions();
     /** Create the menu bar and sub-menus. */
     void createMenuBar();
+    void requestFaucet();
+    void pollFaucetRequest();
+    void showFaucetResult(Faucet::RequestState state, const QString &error = QString());
     /** Create the toolbars */
     void createToolBars();
     /** Create system tray (notification) icon */

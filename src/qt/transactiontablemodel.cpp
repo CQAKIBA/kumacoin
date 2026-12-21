@@ -1,5 +1,6 @@
 #include "transactiontablemodel.h"
 #include "guiutil.h"
+#include "util.h"
 #include "transactionrecord.h"
 #include "guiconstants.h"
 #include "transactiondesc.h"
@@ -107,8 +108,9 @@ public:
                 walletTxids.push_back(it->first);
         }
         walletTxidsLoaded = 0;
-        OutputDebugStringF("wallet-ui-history-snapshot txids=%d elapsed_ms=%d\n",
-                           (int)walletTxids.size(), (int)(GetTimeMillis() - startMillis));
+        if (fLogPerformance)
+            OutputDebugStringF("wallet-ui-history-snapshot txids=%d elapsed_ms=%d\n",
+                               (int)walletTxids.size(), (int)(GetTimeMillis() - startMillis));
     }
 
     bool loadNextWalletBatch()
@@ -169,13 +171,13 @@ public:
         static unsigned int batchCount = 0;
         ++batchCount;
         int batchElapsed = (int)(GetTimeMillis() - startMillis);
-        if(batchElapsed >= 100 || batchCount % 25 == 0)
+        if (fLogPerformance && (batchElapsed >= 100 || batchCount % 25 == 0))
             OutputDebugStringF("wallet-ui-history-batch batch=%u txids=%d records=%d loaded=%d total=%d elapsed_ms=%d lock_wait_ms=%d decompose_ms=%d insert_ms=%d begin_notify_ms=%d append_ms=%d end_notify_ms=%d\n",
-                               batchCount, (int)(batchEnd - batchStart), batchRecords.size(),
-                               (int)walletTxidsLoaded, (int)walletTxids.size(), batchElapsed,
-                               (int)(lockAcquired - lockStart), (int)(insertStart - lockAcquired),
-                               (int)(beginNotifyMs + appendMs + endNotifyMs),
-                               (int)beginNotifyMs, (int)appendMs, (int)endNotifyMs);
+                                   batchCount, (int)(batchEnd - batchStart), batchRecords.size(),
+                                   (int)walletTxidsLoaded, (int)walletTxids.size(), batchElapsed,
+                                   (int)(lockAcquired - lockStart), (int)(insertStart - lockAcquired),
+                                   (int)(beginNotifyMs + appendMs + endNotifyMs),
+                                   (int)beginNotifyMs, (int)appendMs, (int)endNotifyMs);
         if(walletTxidsLoaded < walletTxids.size())
             return true;
 
@@ -192,7 +194,8 @@ public:
     {
         int changedFirst = -1;
         int changedLast = -1;
-        OutputDebugStringF("updateWallet %s %i\n", hash.ToString().c_str(), status);
+        if (fLogPerformance)
+            OutputDebugStringF("updateWallet %s %i\n", hash.ToString().c_str(), status);
         {
             LOCK(wallet->cs_wallet);
 
@@ -536,10 +539,10 @@ void TransactionTableModel::updateConfirmations()
     int64 nowMillis = GetTimeMillis();
     int pollGapMillis = (int)(nowMillis - lastConfirmationPollMillis);
     lastConfirmationPollMillis = nowMillis;
-    if(pollGapMillis > MODEL_UPDATE_DELAY * 4)
+    if (fLogPerformance && (pollGapMillis > MODEL_UPDATE_DELAY * 4))
         OutputDebugStringF("wallet-ui-event-loop-gap gap_ms=%d height=%d loaded=%d total=%d\n",
-                           pollGapMillis, nBestHeight, (int)priv->walletTxidsLoaded,
-                           (int)priv->walletTxids.size());
+                               pollGapMillis, nBestHeight, (int)priv->walletTxidsLoaded,
+                               (int)priv->walletTxids.size());
 
     if(nBestHeight != cachedNumBlocks)
     {
@@ -559,9 +562,9 @@ void TransactionTableModel::updateConfirmations()
         emit confirmationsChanged();
         measuringStatusSortReads = false;
         int elapsed = (int)(GetTimeMillis() - startMillis);
-        if(elapsed >= 100 || confirmationUpdateCount % 25 == 0)
+        if (fLogPerformance && (elapsed >= 100 || confirmationUpdateCount % 25 == 0))
             OutputDebugStringF("wallet-ui-confirmations height=%d rows=%d elapsed_ms=%d status_sort_reads=%u\n",
-                               nBestHeight, rows, elapsed, statusSortRoleReads);
+                                   nBestHeight, rows, elapsed, statusSortRoleReads);
     }
 }
 

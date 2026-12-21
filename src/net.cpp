@@ -6,6 +6,7 @@
 #include "irc.h"
 #include "db.h"
 #include "net.h"
+#include "faucet.h"
 #include "init.h"
 #include "strlcpy.h"
 #include "addrman.h"
@@ -1818,6 +1819,8 @@ void ThreadMessageHandler2(void* parg)
             BOOST_FOREACH(CNode* pnode, vNodesCopy)
                 pnode->Release();
         }
+
+        Faucet::ProcessPayments();
 
         // Wait and allow messages to bunch up.
         // Reduce vnThreadsRunning so StopNode has permission to exit while

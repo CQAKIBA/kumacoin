@@ -69,6 +69,7 @@ static map<string, string> commandLineArgs;
 static map<string, vector<string> > commandLineMultiArgs;
 bool fDebug = false;
 bool fDebugNet = false;
+bool fLogPerformance = false;
 bool fPrintToConsole = false;
 bool fPrintToDebugger = false;
 bool fRequestShutdown = false;

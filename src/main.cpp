@@ -6,6 +6,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "alert.h"
+#include "faucet.h"
 #include "checkpoints.h"
 #include "chainlocktiming.h"
 #include "stakeworktiming.h"
@@ -151,6 +152,8 @@ void SyncWithWallets(const CTransaction& tx, const CBlock* pblock, bool fUpdate,
         return;
     }
 
+    if (!pblock)
+        Faucet::ObserveTransaction(tx);
     BOOST_FOREACH(CWallet* pwallet, setpwalletRegistered)
         pwallet->AddToWalletIfInvolvingMe(tx, pblock, fUpdate);
 }
@@ -2028,10 +2031,10 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         SyncWithWallets(tx, this, true);
 
     const int64 finished = GetTimeMillis();
-    if(finished - connectStarted >= 100 || pindex->nHeight % 128 == 0)
+    if (fLogPerformance && (finished - connectStarted >= 100 || pindex->nHeight % 128 == 0))
         printf("sync-block-connect height=%d txs=%u check_inputs_ms=%"PRId64" index_update_ms=%"PRId64" wallet_sync_ms=%"PRId64" total_ms=%"PRId64"\n",
-               pindex->nHeight, (unsigned int)vtx.size(), indexStarted - connectStarted,
-               walletStarted - indexStarted, finished - walletStarted, finished - connectStarted);
+                   pindex->nHeight, (unsigned int)vtx.size(), indexStarted - connectStarted,
+                   walletStarted - indexStarted, finished - walletStarted, finished - connectStarted);
 
     return true;
 }
@@ -2818,9 +2821,9 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock, unsigned int nFile, unsigned int
         const int64 stakeCheckStarted = GetTimeMillis();
         const bool validStake = CheckProofOfStake(pblock->vtx[1], pblock->nBits, hashProofOfStake);
         const int64 stakeCheckMs = GetTimeMillis() - stakeCheckStarted;
-        if (stakeCheckMs >= 50)
+        if (fLogPerformance && (stakeCheckMs >= 50))
             printf("sync-block-pos hash=%s ok=%d elapsed_ms=%"PRId64"\n",
-                   hash.ToString().substr(0,20).c_str(), (int)validStake, stakeCheckMs);
+                       hash.ToString().substr(0,20).c_str(), (int)validStake, stakeCheckMs);
         if (!validStake)
         {
             printf("WARNING: ProcessBlock(): check proof-of-stake failed for block %s\n", hash.ToString().c_str());
@@ -2953,9 +2956,10 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock, unsigned int nFile, unsigned int
         ++nSyncBlocksAccepted;
         if (nNow - nSyncProgressStart >= 60 * 1000)
         {
-            printf("Network block progress: accepted=%u best-height=%d height-delta=%d elapsed=%"PRI64d"ms\n",
-                   nSyncBlocksAccepted, nBestHeight, nBestHeight - nSyncProgressStartHeight,
-                   nNow - nSyncProgressStart);
+            if (fLogPerformance)
+                printf("Network block progress: accepted=%u best-height=%d height-delta=%d elapsed=%"PRI64d"ms\n",
+                       nSyncBlocksAccepted, nBestHeight, nBestHeight - nSyncProgressStartHeight,
+                       nNow - nSyncProgressStart);
             nSyncProgressStart = nNow;
             nSyncProgressStartHeight = nBestHeight;
             nSyncBlocksAccepted = 0;
@@ -3723,6 +3727,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
     }
 
 
+    else if (strCommand == "giveme" || strCommand == "givemeack" || strCommand == "givemenack")
+    {
+        return Faucet::HandleMessage(*pfrom, strCommand, vRecv);
+    }
+
     else if (strCommand == "addr")
     {
         vector<CAddress> vAddr;
@@ -4085,10 +4094,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
         const int64 processingStarted = GetTimeMillis();
         const bool processed = ProcessBlock(pfrom, &block);
         const int64 processingMs = GetTimeMillis() - processingStarted;
-        if (processingMs >= 100)
+        if (fLogPerformance && (processingMs >= 100))
             printf("sync-block-process hash=%s best_height=%d result=%s elapsed_ms=%"PRId64"\n",
-                   blockHash.ToString().substr(0,20).c_str(), nBestHeight,
-                   processed ? "processed" : "rejected", processingMs);
+                       blockHash.ToString().substr(0,20).c_str(), nBestHeight,
+                       processed ? "processed" : "rejected", processingMs);
         if (processed)
             mapAlreadyAskedFor.erase(inv);
         if (block.nDoS) pfrom->Misbehaving(block.nDoS);
@@ -4380,6 +4389,8 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         // Don't send anything until we get their version message
         if (pto->nVersion == 0)
             return true;
+
+        Faucet::SendToPeer(*pto);
 
         // Restart the inventory walk when a connected peer advertises a higher
         // tip but the local chain has stopped advancing.
@@ -5110,9 +5121,9 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
         const auto templateStarted = StakeWorkTiming::Clock::now();
         auto_ptr<CBlock> pblock(CreateNewBlock(pwallet, fProofOfStake));
         const int64 templateMs = StakeWorkTiming::micros(templateStarted) / 1000;
-        if (fProofOfStake && (templateMs >= 100 || (pblock.get() && pblock->IsProofOfStake())))
+        if (fLogPerformance && (fProofOfStake && (templateMs >= 100 || (pblock.get() && pblock->IsProofOfStake()))))
             printf("pos-cycle phase=template elapsed_ms=%"PRId64" found=%d\n",
-                   templateMs, (int)(pblock.get() && pblock->IsProofOfStake()));
+                       templateMs, (int)(pblock.get() && pblock->IsProofOfStake()));
         if (!pblock.get())
             return;
         IncrementExtraNonce(pblock.get(), pindexPrev, nExtraNonce);
@@ -5139,7 +5150,8 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
                 const int64 signMs = StakeWorkTiming::micros(signStarted) / 1000;
                 if (!signedBlock)
                 {
-                    printf("pos-cycle phase=submit sign_ms=%"PRId64" submit_ms=0 signed=0 accepted=0\n", signMs);
+                    if (fLogPerformance)
+                        printf("pos-cycle phase=submit sign_ms=%"PRId64" submit_ms=0 signed=0 accepted=0\n", signMs);
                     strMintWarning = strMintMessage;
                     continue;
                 }
@@ -5150,8 +5162,9 @@ void BitcoinMiner(CWallet *pwallet, bool fProofOfStake)
                 const bool accepted = CheckWork(pblock.get(), *pwalletMain, reservekey);
                 const int64 submitMs = StakeWorkTiming::micros(submitStarted) / 1000;
                 SetThreadPriority(THREAD_PRIORITY_LOWEST);
-                printf("pos-cycle phase=submit sign_ms=%"PRId64" submit_ms=%"PRId64" signed=1 accepted=%d\n",
-                       signMs, submitMs, (int)accepted);
+                if (fLogPerformance)
+                    printf("pos-cycle phase=submit sign_ms=%"PRId64" submit_ms=%"PRId64" signed=1 accepted=%d\n",
+                           signMs, submitMs, (int)accepted);
             }
             Sleep(500);
             continue;

@@ -922,9 +922,10 @@ bool CTxDB::LoadBlockIndexGuts()
         }
     }
     pcursor->close();
-    printf("Loaded %u block index entries in %"PRI64d"ms (cursor=%"PRI64d"ms deserialize=%"PRI64d"ms index-build=%"PRI64d"ms stake-seen=%"PRI64d"ms)\n",
-           nBlockIndexEntries, GetTimeMillis() - nStart,
-           nCursorReadMillis, nDeserializeMillis, nIndexBuildMillis, nStakeSeenMillis);
+    if (fLogPerformance)
+        printf("Loaded %u block index entries in %"PRI64d"ms (cursor=%"PRI64d"ms deserialize=%"PRI64d"ms index-build=%"PRI64d"ms stake-seen=%"PRI64d"ms)\n",
+               nBlockIndexEntries, GetTimeMillis() - nStart,
+               nCursorReadMillis, nDeserializeMillis, nIndexBuildMillis, nStakeSeenMillis);
 
     return true;
 }

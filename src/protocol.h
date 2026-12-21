@@ -68,6 +68,7 @@ class CMessageHeader
 enum
 {
     NODE_NETWORK = (1 << 0),
+    NODE_FAUCET = (1 << 10),
 };
 
 /** A CService with information about it as peer */

@@ -55,6 +55,8 @@ struct StakeWorkTiming
 
     ~StakeWorkTiming()
     {
+        if (!fLogPerformance)
+            return;
         const int64 total = micros(started);
         if(total < 100000 && result[0] != 's' && !combinePolicy)
             return;
